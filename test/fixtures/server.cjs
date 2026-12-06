@@ -14,6 +14,8 @@ async function withServer(model,run,config={},source=serverSource){
  const reads=[];
  let pretendSymlink=false;
  let upstream;
+ let connectArk=()=>({});
+ const arkAttempts=[];
  let now=Date.UTC(2026,0,1,12), destroyed=0;
  const usage=[];
  class FixtureDate extends Date {
@@ -71,11 +73,32 @@ async function withServer(model,run,config={},source=serverSource){
   assert.equal(options.method,'POST');
   assert.ok(options.headers.Authorization==='Bearer '+safeKey,'unexpected fixture authorization');
   const request=new EventEmitter();
+  arkAttempts.push(performance.now());
+  const connection=connectArk(arkAttempts.length);
   let text='';
   request.write=chunk=>{text+=chunk;};
   request.setTimeout=()=>{};
   let cancelled=false;
   request.destroy=()=>{if(cancelled)return; cancelled=true;destroyed++;queueMicrotask(()=>request.emit('error',Error('fixture abort')));};
+  queueMicrotask(()=>{
+   if(cancelled)return;
+   const socket=new EventEmitter();
+   socket.connecting=!connection.reused;
+   socket.authorized=Boolean(connection.reused);
+   request.reusedSocket=Boolean(connection.reused);
+   request.emit('socket',socket);
+   if(connection.reused)return;
+   if(connection.tlsError||!connection.errorCode){
+    socket.connecting=false;
+    socket.emit('connect');
+   }
+   if(connection.errorCode){
+    request.emit('error',Object.assign(Error('fixture connection failure'),{code:connection.errorCode}));
+    return;
+   }
+   socket.authorized=true;
+   socket.emit('secureConnect');
+  });
   request.end=(last='')=>queueMicrotask(async ()=>{
    text+=last;
    const requestBody=JSON.parse(text);
@@ -114,7 +137,7 @@ async function withServer(model,run,config={},source=serverSource){
   });
   return request;
  }};
- const fixtures={http:proxyHttp,https:mockArk,'node:crypto':require('node:crypto'),'./ai-catalog':require('../../ai-catalog'),fs:auditedFs,path,'dotenv':{config(){}},'sqlite3':{verbose:()=>({Database:function(){return db=new sqlite.Database(':memory:');}})}};
+ const fixtures={http:proxyHttp,https:mockArk,'node:crypto':require('node:crypto'),'node:timers/promises':require('node:timers/promises'),'./ai-catalog':require('../../ai-catalog'),fs:auditedFs,path,'dotenv':{config(){}},'sqlite3':{verbose:()=>({Database:function(){return db=new sqlite.Database(':memory:');}})}};
  function send(target,method='GET',data,overrides={}){
   let req;
   const promise=new Promise((resolve,reject)=>{
@@ -141,7 +164,8 @@ async function withServer(model,run,config={},source=serverSource){
   });
   await opened;
   upstream=()=> 'Fixture answer';
-  await run({get,send,reads,usage,advance:ms=>{now+=ms;},destroyed:()=>destroyed,setSymlink:flag=>{pretendSymlink=flag;},setUpstream:mode=>{upstream=mode;}});
+  await run({get,send,reads,usage,arkAttempts,advance:ms=>{now+=ms;},destroyed:()=>destroyed,
+   setSymlink:flag=>{pretendSymlink=flag;},setUpstream:mode=>{upstream=mode;},setArkConnection:mode=>{connectArk=mode;}});
  }finally{
   if(listener)await new Promise(resolve=>{listener.close(resolve);listener.closeAllConnections();});
   if(db)await new Promise(resolve=>db.close(resolve));

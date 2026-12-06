@@ -296,3 +296,132 @@ test("D07 limits frequency and concurrent calls by direct peer", rateAndConcurre
 test("D07 releases capacity after timeout, disconnect, and upstream errors", timeoutFailuresAndRelease);
 test("D07 enforces and resets its daily budget and tracks reported use", dailyBudget);
 test('AI diagnostics correlate status, transport and model failures without recording private fields', diagnosticsAreUsefulAndRedacted);
+
+test('Ark retries one pre-write timeout and charges both attempts to the daily budget', async () => {
+ await withServer(liteModel, async ({get, usage, arkAttempts, setArkConnection}) => {
+  const sentBefore = chatRequests.length;
+  setArkConnection(attempt => attempt === 1 ? {errorCode:'ETIMEDOUT'} : {});
+  const front = frontFor(get);
+  const request = {message:'帮我制定两日旅游计划', context:front.context.getAIMapContext()};
+  const reply = await get('/api/chat', 'POST', request);
+  assert.equal(reply.status, 200);
+  assert.equal(json(reply).catalog.mode, 'plan');
+  assert.equal(arkAttempts.length, 2);
+  assert.ok(arkAttempts[1] - arkAttempts[0] >= 700);
+  assert.equal(chatRequests.length - sentBefore, 1);
+  assert.equal(chatRequests.at(-1).messages.at(-1).content, request.message);
+  const events = aiLogs(usage).filter(event => event.requestId === reply.headers['x-request-id']);
+  const attempts = events.filter(event => event.event === 'ai.upstream.finished');
+  assert.deepEqual(attempts.map(event => [
+   event.attempt, event.outcome, event.connectionStage, event.retryKind, event.retryReason
+  ]), [
+   [1, 'request_error', 'dns_or_tcp', null, null],
+   [2, 'success', 'response', 'network', 'ETIMEDOUT']
+  ]);
+  assert.ok(events.some(event => event.event === 'ai.upstream.retry' && event.delayMs === 750));
+  const counts = usage.find(([label]) => label === 'AI usage UTC')[1];
+  assert.equal(counts.calls, 2);
+  assert.equal(counts.reportedCalls, 1);
+  codeIs(await get('/api/chat', 'POST', question), 429, 'AI_DAILY_BUDGET');
+  assert.equal(arkAttempts.length, 2);
+ }, {AI_DAILY_CALL_LIMIT:'2'});
+
+ await withServer(liteModel, async ({get, usage, arkAttempts, setArkConnection}) => {
+  setArkConnection(() => ({errorCode:'EAI_AGAIN'}));
+  codeIs(await get('/api/chat', 'POST', question), 429, 'AI_DAILY_BUDGET');
+  assert.equal(arkAttempts.length, 1);
+  assert.ok(aiLogs(usage).some(event => event.event === 'ai.upstream.retry' && event.outcome === 'budget_exhausted'));
+ }, {AI_DAILY_CALL_LIMIT:'1'});
+});
+
+test('Ark network and model-output retries share two upstream slots', async () => {
+ await withServer(liteModel, async ({get, usage, arkAttempts, setArkConnection, setUpstream}) => {
+  const sentBefore = chatRequests.length;
+  setArkConnection(attempt => ({errorCode:attempt === 1 ? 'ECONNRESET' : 'EAI_AGAIN', tlsError:attempt === 1}));
+  const failed = await get('/api/chat', 'POST', question);
+  codeIs(failed, 502, 'AI_UPSTREAM_UNAVAILABLE');
+  const attempts = aiLogs(usage).filter(event =>
+   event.requestId === failed.headers['x-request-id'] && event.event === 'ai.upstream.finished');
+  assert.deepEqual(attempts.map(event => [event.networkError, event.connectionStage]), [
+   ['ECONNRESET', 'tls_handshake'], ['EAI_AGAIN', 'dns_or_tcp']
+  ]);
+  assert.equal(arkAttempts.length, 2);
+  assert.equal(chatRequests.length, sentBefore);
+
+  const front = frontFor(get);
+  const askOutside = {message:'请推荐三个系统外景点。', context:front.context.getAIMapContext()};
+  setUpstream(() => ({places:[]}));
+  setArkConnection(attempt => attempt === 3 || attempt === 6 ? {errorCode:'ETIMEDOUT'} : {});
+  const netThenModel = await get('/api/chat', 'POST', askOutside);
+  assert.equal(netThenModel.status, 200);
+  assert.match(json(netThenModel).answer, /未取得可用/);
+  assert.equal(arkAttempts.length, 4);
+  const modelThenNet = await get('/api/chat', 'POST', askOutside);
+  codeIs(modelThenNet, 502, 'AI_UPSTREAM_UNAVAILABLE');
+  assert.equal(arkAttempts.length, 6);
+ });
+});
+
+test('Ark skips retry when the caller disconnects during the wait', async () => {
+ await withServer(liteModel, async ({send, get, usage, arkAttempts, setArkConnection}) => {
+  setArkConnection(() => ({errorCode:'ETIMEDOUT'}));
+  const connection = send('/api/chat', 'POST', question);
+  const closed = connection.promise.catch(() => null);
+  await waitFor(() => aiLogs(usage).some(event => event.event === 'ai.upstream.retry' && event.outcome === 'scheduled'));
+  connection.cancel();
+  await closed;
+  await waitFor(() => aiLogs(usage).some(event => event.event === 'ai.upstream.retry' && event.outcome === 'client_cancelled'));
+  assert.equal(arkAttempts.length, 1);
+  setArkConnection(() => ({}));
+  assert.equal((await get('/api/chat', 'POST', question)).status, 200);
+  assert.equal(arkAttempts.length, 2);
+ });
+});
+
+test('Ark retry uses the remaining deadline and skips a wait that cannot fit', async () => {
+ await withServer(liteModel, async ({get, usage, arkAttempts, setArkConnection, setUpstream}) => {
+  setArkConnection(attempt => attempt === 1 ? {errorCode:'ETIMEDOUT'} : {});
+  setUpstream(() => new Promise(() => {}));
+  codeIs(await get('/api/chat', 'POST', question), 504, 'AI_TIMEOUT');
+  assert.equal(arkAttempts.length, 2);
+  const logs = aiLogs(usage);
+  const retry = logs.find(event => event.event === 'ai.upstream.finished' && event.attempt === 2);
+  assert.equal(retry.outcome, 'timeout');
+  assert.ok(retry.elapsedMs < 850);
+  assert.ok(logs.find(event => event.event === 'ai.request.finished').elapsedMs < 1550);
+ }, {AI_UPSTREAM_TIMEOUT_MS:'1100'});
+
+ await withServer(liteModel, async ({get, usage, arkAttempts, setArkConnection}) => {
+  setArkConnection(() => ({errorCode:'ETIMEDOUT'}));
+  codeIs(await get('/api/chat', 'POST', question), 502, 'AI_UPSTREAM_UNAVAILABLE');
+  assert.equal(arkAttempts.length, 1);
+  assert.ok(aiLogs(usage).some(event => event.event === 'ai.upstream.retry' && event.outcome === 'insufficient_time'));
+ }, {AI_UPSTREAM_TIMEOUT_MS:'600'});
+});
+
+test('Ark does not retry after HTTP data may have been sent or for permanent failures', async () => {
+ await withServer(liteModel, async ({get, usage, arkAttempts, setArkConnection, setUpstream}) => {
+  for (const reused of [false, true]) {
+   setArkConnection(() => ({reused}));
+   setUpstream(() => ({testTransportError:true}));
+   const reply = await get('/api/chat', 'POST', question);
+   codeIs(reply, 502, 'AI_UPSTREAM_UNAVAILABLE');
+   const event = aiLogs(usage).find(event =>
+    event.requestId === reply.headers['x-request-id'] && event.event === 'ai.upstream.finished');
+   assert.equal(event.connectionStage, 'request_write');
+   assert.equal(event.reusedSocket, reused);
+  }
+  assert.equal(arkAttempts.length, 2);
+
+  setArkConnection(() => ({errorCode:'CERT_HAS_EXPIRED', tlsError:true}));
+  codeIs(await get('/api/chat', 'POST', question), 502, 'AI_UPSTREAM_UNAVAILABLE');
+  setArkConnection(() => ({}));
+  for (const [status, code] of [[401,'AuthenticationError'], [400,'InvalidParameter'], [429,'QuotaExceeded']]) {
+   setUpstream(() => ({testStatus:status, testBody:JSON.stringify({error:{code}})}));
+   codeIs(await get('/api/chat', 'POST', question), status === 429 ? 429 : 502,
+    status === 429 ? 'AI_QUOTA_EXHAUSTED' : 'AI_UPSTREAM_UNAVAILABLE');
+  }
+  assert.equal(arkAttempts.length, 6);
+  assert.equal(aiLogs(usage).filter(event => event.event === 'ai.upstream.retry').length, 0);
+ });
+});

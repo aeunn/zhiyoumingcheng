@@ -1,6 +1,7 @@
 const http = require('http');
 const https = require('https');
 const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const fs = require('fs');
 const path = require('path');
 const { createAIChatPlan, formatAIChatAnswer } = require('./ai-catalog');
@@ -343,12 +344,17 @@ function admitAiClient(address) {
     return { client };
 }
 
-function nextAiCall() {
+function currentAiDay() {
     const date = new Date().toISOString().slice(0, 10);
     if (aiDay?.date !== date) aiDay = { date, calls: 0, reportedCalls: 0, reportedTokens: 0 };
-    if (aiDay.calls >= aiLimits.dailyCalls) return null;
-    aiDay.calls++;
     return aiDay;
+}
+
+function nextAiCall() {
+    const day = currentAiDay();
+    if (day.calls >= aiLimits.dailyCalls) return null;
+    day.calls++;
+    return day;
 }
 
 function recordAiUsage(day, usage) {
@@ -404,8 +410,11 @@ const loggedNetworkCodes = new Set([
     'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN'
 ]);
 
-function requestArk(plan, retry, day, timeout, signal, log) {
-    const messages = retry ? [...plan.messages, {
+const retryableArkConnectionCodes = new Set(['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN']);
+const arkNetworkRetryDelayMs = 750;
+
+function requestArk(plan, retryModelOutput, day, deadline, signal, log) {
+    const messages = retryModelOutput ? [...plan.messages, {
         role: 'user',
         content: '请换一组有把握的系统外参考，严格返回 JSON：{"places":[{"name":"真实景点名称","city":"城市"}]}。'
     }] : plan.messages;
@@ -430,17 +439,24 @@ function requestArk(plan, retry, day, timeout, signal, log) {
     return new Promise(resolve => {
         const startedAt = performance.now();
         let upstream;
+        let socket;
+        let connectionStage = 'waiting_for_socket';
+        let requestWriteStarted = false;
         let upstreamStatus = null;
         let done = false;
-        const timer = setTimeout(() => stop({ error: 'AI_TIMEOUT' }, 'timeout'), timeout);
+        const timer = setTimeout(onTimeout, Math.max(0, deadline - startedAt));
 
         function finish(result, outcome, details = {}) {
             if (done) return;
             done = true;
             clearTimeout(timer);
             signal.removeEventListener('abort', onAbort);
+            socket?.off('connect', onConnect);
+            socket?.off('secureConnect', sendRequest);
             log({
                 outcome,
+                connectionStage,
+                reusedSocket: upstream?.reusedSocket === true,
                 upstreamStatus,
                 upstreamErrorCode: null,
                 networkError: null,
@@ -460,6 +476,33 @@ function requestArk(plan, retry, day, timeout, signal, log) {
         function onAbort() {
             stop({ cancelled: true }, 'client_cancelled');
         }
+        function onTimeout() {
+            stop({ error: 'AI_TIMEOUT' }, 'timeout');
+        }
+        function onConnect() {
+            connectionStage = 'tls_handshake';
+        }
+        function sendRequest() {
+            if (done || requestWriteStarted) return;
+            if (performance.now() >= deadline) return onTimeout();
+            connectionStage = 'request_write';
+            requestWriteStarted = true;
+            try {
+                upstream.end(postData);
+            } catch (error) {
+                unavailable('request_setup_error', error);
+                upstream.destroy();
+            }
+        }
+        function onSocket(assignedSocket) {
+            if (done) return;
+            socket = assignedSocket;
+            // Hold HTTP headers and body until a fresh connection completes TLS.
+            if (upstream.reusedSocket || socket.authorized) return sendRequest();
+            connectionStage = socket.connecting ? 'dns_or_tcp' : 'tls_handshake';
+            socket.once('connect', onConnect);
+            socket.once('secureConnect', sendRequest);
+        }
         function unavailable(outcome, error) {
             const code = error?.code;
             let networkError = null;
@@ -467,13 +510,16 @@ function requestArk(plan, retry, day, timeout, signal, log) {
                 if (loggedNetworkCodes.has(code)) networkError = code;
                 else networkError = /^(ERR_TLS_|ERR_SSL_)/.test(code) ? 'TLS_ERROR' : 'UNKNOWN_CODE';
             }
-            finish({ error: 'AI_UPSTREAM_UNAVAILABLE' }, outcome, { networkError });
+            const retryCode = outcome === 'request_error' && !requestWriteStarted &&
+                upstreamStatus === null && retryableArkConnectionCodes.has(code) ? code : null;
+            finish({ error: 'AI_UPSTREAM_UNAVAILABLE', retryCode, connectionStage }, outcome, { networkError });
         }
 
         if (signal.aborted) return onAbort();
         signal.addEventListener('abort', onAbort, { once: true });
         try {
             upstream = https.request(options, response => {
+                connectionStage = 'response';
                 upstreamStatus = response.statusCode ?? null;
                 let body = '';
                 let size = 0;
@@ -490,6 +536,7 @@ function requestArk(plan, retry, day, timeout, signal, log) {
                 response.once('aborted', () => unavailable('response_aborted'));
                 response.once('end', () => {
                     if (done) return;
+                    if (performance.now() >= deadline) return onTimeout();
                     const emptyBody = !body.trim();
                     let result;
                     try {
@@ -524,7 +571,7 @@ function requestArk(plan, retry, day, timeout, signal, log) {
                 });
             });
             upstream.once('error', error => unavailable('request_error', error));
-            upstream.end(postData);
+            upstream.once('socket', onSocket);
         } catch (error) {
             unavailable('request_setup_error', error);
         }
@@ -635,17 +682,54 @@ async function handleAiChat(req, res, capabilities) {
         if (plan.answer) return reply(200, { success: true, answer: plan.answer, catalog });
         if (!ARK_API_KEY || !ARK_MODEL) return reject('AI_NOT_CONFIGURED');
 
-        const deadline = Date.now() + aiLimits.upstreamTimeoutMs;
+        const deadline = performance.now() + aiLimits.upstreamTimeoutMs;
+        let retryModelOutput = false;
+        let networkRetry = null;
         for (let attempt = 0; attempt < 2; attempt++) {
             stage = 'upstream';
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) return reject('AI_TIMEOUT');
+            if (controller.signal.aborted) return;
+            if (performance.now() >= deadline) {
+                if (networkRetry) log('ai.upstream.retry', { ...networkRetry, outcome: 'deadline_reached' });
+                return reject('AI_TIMEOUT');
+            }
             const day = nextAiCall();
-            if (!day) return reject('AI_DAILY_BUDGET');
-            const upstream = await requestArk(plan, attempt > 0, day, remaining, controller.signal,
-                details => log('ai.upstream.finished', { attempt: attempt + 1, ...details }));
+            if (!day) {
+                if (networkRetry) log('ai.upstream.retry', { ...networkRetry, outcome: 'budget_exhausted' });
+                return reject('AI_DAILY_BUDGET');
+            }
+            const upstream = await requestArk(plan, retryModelOutput, day, deadline, controller.signal,
+                details => log('ai.upstream.finished', {
+                    attempt: attempt + 1,
+                    retryKind: networkRetry ? 'network' : retryModelOutput ? 'model_output' : null,
+                    retryReason: networkRetry?.retryReason ?? null,
+                    ...details
+                }));
             if (upstream.cancelled || controller.signal.aborted) return;
-            if (upstream.error) return reject(upstream.error);
+            if (upstream.error) {
+                if (attempt > 0 || !upstream.retryCode) return reject(upstream.error);
+                networkRetry = {
+                    attempt: attempt + 2,
+                    retryReason: upstream.retryCode,
+                    connectionStage: upstream.connectionStage
+                };
+                if (currentAiDay().calls >= aiLimits.dailyCalls) {
+                    log('ai.upstream.retry', { ...networkRetry, outcome: 'budget_exhausted' });
+                    return reject('AI_DAILY_BUDGET');
+                }
+                if (performance.now() + arkNetworkRetryDelayMs >= deadline) {
+                    log('ai.upstream.retry', { ...networkRetry, outcome: 'insufficient_time' });
+                    return reject(upstream.error);
+                }
+                log('ai.upstream.retry', { ...networkRetry, outcome: 'scheduled', delayMs: arkNetworkRetryDelayMs });
+                try {
+                    await delay(arkNetworkRetryDelayMs, undefined, { signal: controller.signal });
+                } catch (error) {
+                    if (!controller.signal.aborted) throw error;
+                    log('ai.upstream.retry', { ...networkRetry, outcome: 'client_cancelled' });
+                    return;
+                }
+                continue;
+            }
 
             stage = 'model_output';
             let invalidJson = false;
@@ -658,6 +742,7 @@ async function handleAiChat(req, res, capabilities) {
                 answer: rendered.answer,
                 catalog: { ...catalog, ids: rendered.ids, fallback: rendered.fallback }
             });
+            retryModelOutput = true;
         }
         return reply(200, {
             success: true,
