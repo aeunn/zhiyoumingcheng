@@ -1,5 +1,6 @@
 const http = require('http');
 const https = require('https');
+const { randomUUID } = require('node:crypto');
 const fs = require('fs');
 const path = require('path');
 const { createAIChatPlan, formatAIChatAnswer } = require('./ai-catalog');
@@ -390,7 +391,20 @@ function upstreamAiError(code, status) {
     return status === 429 ? 'AI_UPSTREAM_BUSY' : 'AI_UPSTREAM_UNAVAILABLE';
 }
 
-function requestArk(plan, retry, day, timeout, signal) {
+// Log fixed codes only. Upstream fields and exception messages can contain request data.
+const loggedArkErrorCodes = new Set([
+    'QuotaExceeded', 'SetLimitExceeded', 'AccountQuotaExceeded', 'ModelAccountTpdRateLimitExceeded',
+    'InvalidEndpoint.ClosedEndpoint', 'InvalidParameter', 'AuthenticationError', 'PermissionDenied',
+    'EndpointNotFound', 'ModelNotFound', 'RateLimitExceeded', 'ServerOverloaded', 'InternalServiceError',
+    'ServiceUnavailable'
+]);
+const loggedNetworkCodes = new Set([
+    'ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE',
+    'ENETUNREACH', 'EHOSTUNREACH', 'ERR_STREAM_PREMATURE_CLOSE', 'ERR_TLS_CERT_ALTNAME_INVALID',
+    'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN'
+]);
+
+function requestArk(plan, retry, day, timeout, signal, log) {
     const messages = retry ? [...plan.messages, {
         role: 'user',
         content: '请换一组有把握的系统外参考，严格返回 JSON：{"places":[{"name":"真实景点名称","city":"城市"}]}。'
@@ -414,73 +428,141 @@ function requestArk(plan, retry, day, timeout, signal) {
     };
 
     return new Promise(resolve => {
+        const startedAt = performance.now();
         let upstream;
+        let upstreamStatus = null;
         let done = false;
-        const timer = setTimeout(() => stop({ error: 'AI_TIMEOUT' }), timeout);
+        const timer = setTimeout(() => stop({ error: 'AI_TIMEOUT' }, 'timeout'), timeout);
 
-        function finish(result) {
+        function finish(result, outcome, details = {}) {
             if (done) return;
             done = true;
             clearTimeout(timer);
             signal.removeEventListener('abort', onAbort);
+            log({
+                outcome,
+                upstreamStatus,
+                upstreamErrorCode: null,
+                networkError: null,
+                emptyBody: null,
+                emptyContent: null,
+                finishReason: null,
+                elapsedMs: Math.round(performance.now() - startedAt),
+                cancelled: result.cancelled === true,
+                ...details
+            });
             resolve(result);
         }
-        function stop(result) {
-            finish(result);
+        function stop(result, outcome, details) {
+            finish(result, outcome, details);
             upstream?.destroy();
         }
         function onAbort() {
-            stop({ cancelled: true });
+            stop({ cancelled: true }, 'client_cancelled');
         }
-        function unavailable() {
-            finish({ error: 'AI_UPSTREAM_UNAVAILABLE' });
+        function unavailable(outcome, error) {
+            const code = error?.code;
+            let networkError = null;
+            if (typeof code === 'string') {
+                if (loggedNetworkCodes.has(code)) networkError = code;
+                else networkError = /^(ERR_TLS_|ERR_SSL_)/.test(code) ? 'TLS_ERROR' : 'UNKNOWN_CODE';
+            }
+            finish({ error: 'AI_UPSTREAM_UNAVAILABLE' }, outcome, { networkError });
         }
 
         if (signal.aborted) return onAbort();
         signal.addEventListener('abort', onAbort, { once: true });
         try {
             upstream = https.request(options, response => {
+                upstreamStatus = response.statusCode ?? null;
                 let body = '';
                 let size = 0;
                 response.setEncoding('utf8');
                 response.on('data', chunk => {
                     if (done) return;
                     size += Buffer.byteLength(chunk);
-                    if (size > 256 * 1024) return stop({ error: 'AI_UPSTREAM_UNAVAILABLE' });
+                    if (size > 256 * 1024) {
+                        return stop({ error: 'AI_UPSTREAM_UNAVAILABLE' }, 'response_too_large', { emptyBody: false });
+                    }
                     body += chunk;
                 });
-                response.once('error', unavailable);
-                response.once('aborted', unavailable);
+                response.once('error', error => unavailable('response_error', error));
+                response.once('aborted', () => unavailable('response_aborted'));
                 response.once('end', () => {
                     if (done) return;
+                    const emptyBody = !body.trim();
                     let result;
                     try {
                         result = JSON.parse(body);
                     } catch {
-                        return finish({ error: upstreamAiError(undefined, response.statusCode) });
+                        return finish({ error: upstreamAiError(undefined, upstreamStatus) },
+                            emptyBody ? 'empty_body' : 'invalid_json', { emptyBody });
                     }
 
                     recordAiUsage(day, result?.usage);
-                    const content = result?.choices?.[0]?.message?.content;
-                    if (response.statusCode < 200 || response.statusCode >= 300 ||
-                        typeof content !== 'string' || !content.trim() || content.includes(ARK_API_KEY)) {
-                        return finish({ error: upstreamAiError(result?.error?.code, response.statusCode) });
+                    const choice = result?.choices?.[0];
+                    const content = choice?.message?.content;
+                    const code = result?.error?.code;
+                    const details = {
+                        upstreamErrorCode: loggedArkErrorCodes.has(code) ? code : typeof code === 'string' ? 'UNKNOWN_CODE' : null,
+                        emptyBody,
+                        emptyContent: content == null || (typeof content === 'string' && !content.trim()),
+                        finishReason: ['stop', 'length', 'content_filter', 'tool_calls'].includes(choice?.finish_reason)
+                            ? choice.finish_reason : null
+                    };
+                    if (upstreamStatus < 200 || upstreamStatus >= 300) {
+                        return finish({ error: upstreamAiError(code, upstreamStatus) }, 'http_error', details);
                     }
-                    finish({ content });
+                    if (details.emptyContent || typeof content !== 'string') {
+                        return finish({ error: upstreamAiError(code, upstreamStatus) },
+                            details.emptyContent ? 'empty_content' : 'invalid_content_type', details);
+                    }
+                    if (content.includes(ARK_API_KEY)) {
+                        return finish({ error: upstreamAiError(code, upstreamStatus) }, 'blocked_sensitive_content', details);
+                    }
+                    finish({ content }, 'success', details);
                 });
             });
-            upstream.once('error', unavailable);
+            upstream.once('error', error => unavailable('request_error', error));
             upstream.end(postData);
-        } catch {
-            unavailable();
+        } catch (error) {
+            unavailable('request_setup_error', error);
         }
     });
 }
 
 async function handleAiChat(req, res, capabilities) {
+    const requestId = req.method === 'POST' ? randomUUID() : null;
+    const startedAt = performance.now();
+    let mode = null;
+    let stage = 'admission';
+    let responseCode = null;
+
+    function log(event, details) {
+        console.log(JSON.stringify({ event, requestId, mode, ...details }));
+    }
+    if (requestId) {
+        res.setHeader('X-Request-Id', requestId);
+        log('ai.request.received');
+        function logEnd(cancelled) {
+            log('ai.request.finished', {
+                status: res.headersSent ? res.statusCode : null,
+                code: responseCode,
+                stage,
+                elapsedMs: Math.round(performance.now() - startedAt),
+                cancelled
+            });
+        }
+        res.once('finish', () => logEnd(false));
+        res.once('close', () => {
+            if (!res.writableFinished) logEnd(true);
+        });
+    }
+
     function reply(status, payload, headers = {}) {
         if (res.destroyed || res.writableEnded) return;
         if (ARK_API_KEY && payload.answer?.includes(ARK_API_KEY)) return reject('AI_UPSTREAM_UNAVAILABLE');
+        responseCode = payload.code ?? null;
         if (status >= 400 && !req.complete) res.setHeader('Connection', 'close');
         res.writeHead(status, {
             'Content-Type': 'application/json; charset=utf-8',
@@ -497,7 +579,7 @@ async function handleAiChat(req, res, capabilities) {
     res.setHeader('Vary', 'Origin');
     if (!isAiOriginAllowed(req)) return reject('AI_ORIGIN_DENIED');
     if (req.headers.origin) res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
-    res.setHeader('Access-Control-Expose-Headers', 'Retry-After');
+    res.setHeader('Access-Control-Expose-Headers', 'Retry-After, X-Request-Id');
     if (req.method === 'OPTIONS') {
         res.writeHead(204, {
             'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -520,8 +602,9 @@ async function handleAiChat(req, res, capabilities) {
 
     const controller = new AbortController();
     const onClose = () => controller.abort();
-    res.once('close', onClose);
+    res.prependOnceListener('close', onClose);
     try {
+        stage = 'read_body';
         const input = await readJsonBody(req, res, aiLimits.bodyBytes);
         if (input.cancelled || controller.signal.aborted) return;
         if (input.status === 413) return reject('AI_BODY_TOO_LARGE');
@@ -539,7 +622,9 @@ async function handleAiChat(req, res, capabilities) {
         if (!message) return reject('AI_MESSAGE_REQUIRED');
         if ([...message].length > aiLimits.messageChars) return reject('AI_MESSAGE_TOO_LONG');
 
+        stage = 'catalog_planning';
         const plan = createAIChatPlan(message, context);
+        mode = plan.mode;
         const catalog = {
             mode: plan.mode,
             received: plan.received,
@@ -552,15 +637,22 @@ async function handleAiChat(req, res, capabilities) {
 
         const deadline = Date.now() + aiLimits.upstreamTimeoutMs;
         for (let attempt = 0; attempt < 2; attempt++) {
+            stage = 'upstream';
             const remaining = deadline - Date.now();
             if (remaining <= 0) return reject('AI_TIMEOUT');
             const day = nextAiCall();
             if (!day) return reject('AI_DAILY_BUDGET');
-            const upstream = await requestArk(plan, attempt > 0, day, remaining, controller.signal);
+            const upstream = await requestArk(plan, attempt > 0, day, remaining, controller.signal,
+                details => log('ai.upstream.finished', { attempt: attempt + 1, ...details }));
             if (upstream.cancelled || controller.signal.aborted) return;
             if (upstream.error) return reject(upstream.error);
 
-            const rendered = formatAIChatAnswer(plan, upstream.content);
+            stage = 'model_output';
+            let invalidJson = false;
+            const rendered = formatAIChatAnswer(plan, upstream.content, () => { invalidJson = true; });
+            if (invalidJson || !rendered || rendered.fallback) {
+                log('ai.model.output', { attempt: attempt + 1, invalidJson, accepted: Boolean(rendered), fallback: rendered?.fallback === true });
+            }
             if (rendered) return reply(200, {
                 success: true,
                 answer: rendered.answer,

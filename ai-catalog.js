@@ -244,10 +244,11 @@ function createAIChatPlan(message, context) {
     ] };
 }
 
-function parseModelJSON(content) {
+function parseModelJSON(content, onInvalidJson) {
     try {
         return JSON.parse(content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1'));
     } catch {
+        onInvalidJson?.();
         return null;
     }
 }
@@ -314,9 +315,9 @@ function catalogReason(place, reason) {
     return '系统已收录并标注位置';
 }
 
-function formatAIChatAnswer(plan, content) {
+function formatAIChatAnswer(plan, content, onInvalidJson) {
     if (plan.mode === 'general') return { answer: content };
-    const response = parseModelJSON(content);
+    const response = parseModelJSON(content, onInvalidJson);
     if (plan.mode === 'outside') return formatOutsideAnswer(plan, response);
 
     const byId = new Map(plan.candidates.map(place => [place.id, place]));

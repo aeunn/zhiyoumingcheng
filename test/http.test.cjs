@@ -22,6 +22,72 @@ const waitFor=async predicate=>{
  }
 };
 const fixtureHost='https://tour.example';
+
+function aiLogs(logs) {
+ return logs.flatMap(([line]) => line.startsWith('{"event":"ai.') ? [JSON.parse(line)] : []);
+}
+
+async function diagnosticsAreUsefulAndRedacted() {
+ await withServer(liteModel, async ({get, usage, setUpstream}) => {
+  const visited = new Set();
+  const privateMessage = 'private-message-fixture';
+  const privatePlace = 'private-place-fixture';
+  const body = {message:privateMessage, context:{attractions:[{name:privatePlace, coordinates:[1,2]}]}};
+
+  async function check(fixture, expectedStatus, expectedDetails) {
+   setUpstream(() => fixture);
+   const reply = await get('/api/chat', 'POST', body, {
+    headers:{Origin:fixtureHost, 'X-Request-Id':'untrusted-fixture-id'}
+   });
+   assert.equal(reply.status, expectedStatus);
+   assert.match(reply.headers['access-control-expose-headers'], /X-Request-Id/i);
+   const id = reply.headers['x-request-id'];
+   assert.match(id, /^[0-9a-f-]{36}$/);
+   assert.equal(visited.has(id), false);
+   visited.add(id);
+   const events = aiLogs(usage).filter(event => event.requestId === id);
+   assert.deepEqual(events.map(event => event.event), ['ai.request.received', 'ai.upstream.finished', 'ai.request.finished']);
+   const [, upstream, finished] = events;
+   assert.equal(upstream.attempt, 1);
+   assert.equal(upstream.mode, 'general');
+   assert.equal(upstream.cancelled, false);
+   for (const [field, value] of Object.entries(expectedDetails)) assert.equal(upstream[field], value, field);
+   assert.ok(upstream.elapsedMs >= 0);
+   assert.ok(finished.elapsedMs >= upstream.elapsedMs);
+   assert.equal(finished.status, expectedStatus);
+   assert.equal(finished.code, json(reply).code ?? null);
+   assert.equal(finished.cancelled, false);
+  }
+
+  await check('private-response-fixture', 200, {outcome:'success', upstreamStatus:200, emptyContent:false});
+  await check({testQuota:true}, 429, {outcome:'http_error', upstreamStatus:429, upstreamErrorCode:'QuotaExceeded'});
+  await check({testStatus:500, testBody:JSON.stringify({error:{code:safeKey, message:privateMessage}})}, 502,
+   {outcome:'http_error', upstreamStatus:500, upstreamErrorCode:'UNKNOWN_CODE'});
+  await check({testTransportError:true}, 502, {outcome:'request_error', upstreamStatus:null, networkError:'ECONNRESET'});
+  await check({testResponseAborted:true}, 502, {outcome:'response_aborted', upstreamStatus:200, emptyContent:null});
+  await check({testInvalidJSON:true}, 502, {outcome:'invalid_json', upstreamStatus:200, emptyBody:false});
+  await check({testBody:'  '}, 502, {outcome:'empty_body', upstreamStatus:200, emptyBody:true, emptyContent:null});
+  await check({testBody:JSON.stringify({choices:[{message:{content:' '}, finish_reason:'length'}]})}, 502,
+   {outcome:'empty_content', upstreamStatus:200, emptyBody:false, emptyContent:true, finishReason:'length'});
+  await check('blocked ' + safeKey, 502, {outcome:'blocked_sensitive_content', emptyContent:false});
+
+  setUpstream(() => 'not structured model JSON');
+  const front = frontFor(get);
+  const catalog = front.context.getAIMapContext();
+  const reply = await get('/api/chat', 'POST', {message:'请推荐三个景点。', context:catalog});
+  assert.equal(reply.status, 200);
+  const model = aiLogs(usage).find(event => event.requestId === reply.headers['x-request-id'] && event.event === 'ai.model.output');
+  assert.ok(model?.invalidJson && model.fallback && model.accepted);
+  assert.equal(model.mode, 'catalog');
+
+  const serialized = JSON.stringify(usage);
+  for (const value of [safeKey, privateMessage, privatePlace, 'private-response-fixture',
+   'not structured model JSON', 'untrusted-fixture-id', 'Authorization', catalog.attractions[0].name]) {
+   assert.equal(serialized.includes(value), false);
+  }
+ }, {AI_ALLOWED_ORIGINS:fixtureHost, AI_REQUESTS_PER_MINUTE:'30'});
+}
+
 async function inputsAndOrigins(){
  await withServer(liteModel,async ({get,reads,usage,setSymlink})=>{
   const sent=chatRequests.length;
@@ -147,9 +213,13 @@ async function rateAndConcurrency(){
  });
 }
 async function timeoutFailuresAndRelease(){
- await withServer(liteModel,async ({get,send,setUpstream,destroyed})=>{
+ await withServer(liteModel,async ({get,send,setUpstream,destroyed,usage})=>{
   setUpstream(()=>new Promise(()=>{}));
-  codeIs(await get('/api/chat','POST',question),504,'AI_TIMEOUT');
+  const timedOut = await get('/api/chat','POST',question);
+  codeIs(timedOut,504,'AI_TIMEOUT');
+  const timeoutEvent = aiLogs(usage).find(event => event.requestId === timedOut.headers['x-request-id'] && event.event === 'ai.upstream.finished');
+  assert.equal(timeoutEvent?.outcome,'timeout');
+  assert.equal(timeoutEvent.cancelled,false);
   assert.equal(destroyed(),1);
   setUpstream(()=>({testTransportError:true}));
   codeIs(await get('/api/chat','POST',question),502,'AI_UPSTREAM_UNAVAILABLE');
@@ -173,9 +243,20 @@ async function timeoutFailuresAndRelease(){
   const connection=send('/api/chat','POST',question);
   const cancelled=connection.promise.catch(()=>null);
   await waitFor(()=>chatRequests.length===base+1);
+  const id = aiLogs(usage).at(-1).requestId;
   connection.cancel();
   await cancelled;
   await waitFor(()=>destroyed()===2);
+  const events = aiLogs(usage).filter(event => event.requestId === id);
+  assert.deepEqual(events.map(event => event.event), ['ai.request.received', 'ai.upstream.finished', 'ai.request.finished']);
+  const finished = events.filter(event => event.event === 'ai.request.finished');
+  assert.equal(finished.length,1);
+  assert.equal(finished[0].cancelled,true);
+  assert.equal(finished[0].status,null);
+  const upstream = events.filter(event => event.event === 'ai.upstream.finished');
+  assert.equal(upstream.length,1);
+  assert.equal(upstream[0].outcome,'client_cancelled');
+  assert.equal(upstream[0].cancelled,true);
   setUpstream(()=> 'Recovered after disconnect');
   assert.equal(json(await get('/api/chat','POST',question)).answer,'Recovered after disconnect');
  },{AI_UPSTREAM_TIMEOUT_MS:'120',REQUEST_BODY_TIMEOUT_MS:'85',AI_REQUESTS_PER_MINUTE:'30'});
@@ -214,3 +295,4 @@ test("D05 and D07 validate payloads and preserve isolated SQLite favorites", inv
 test("D07 limits frequency and concurrent calls by direct peer", rateAndConcurrency);
 test("D07 releases capacity after timeout, disconnect, and upstream errors", timeoutFailuresAndRelease);
 test("D07 enforces and resets its daily budget and tracks reported use", dailyBudget);
+test('AI diagnostics correlate status, transport and model failures without recording private fields', diagnosticsAreUsefulAndRedacted);

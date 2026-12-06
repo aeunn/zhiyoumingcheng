@@ -80,24 +80,31 @@ async function withServer(model,run,config={},source=serverSource){
    text+=last;
    const requestBody=JSON.parse(text);
    chatRequests.push(requestBody);
-   const response=new EventEmitter();
-   response.statusCode=200; response.setEncoding=()=>{};
-   callback(response);
    const content=await upstream(requestBody);
    if(cancelled)return;
+   if(content?.testTransportError){
+    request.emit('error',Object.assign(Error('fixture upstream connection failed'),{code:'ECONNRESET'}));
+    return;
+   }
+   const response=new EventEmitter();
+   response.statusCode=content?.testStatus??(content?.testQuota||content?.testPaused||content?.testOther429?429:200);
+   response.setEncoding=()=>{};
+   callback(response);
    if(content?.testQuota||content?.testPaused){
-    response.statusCode=429;
     response.emit('data',JSON.stringify({error:{code:content.testPaused?'SetLimitExceeded':'QuotaExceeded',message:'synthetic private '+safeKey},model:'hidden-fixture'}));
     response.emit('end');return;
    }
    if(content?.testOther429){
-    response.statusCode=429;
     response.emit('data',JSON.stringify({error:{code:'ServerOverloaded',message:'synthetic private '+safeKey}}));
     response.emit('end');return;
    }
-   if(content?.testTransportError){
-    request.emit('error',Error('fixture upstream connection failed'));
+   if(content?.testResponseAborted){
+    response.emit('aborted');
+    response.emit('error',Object.assign(Error('fixture upstream response failed'),{code:'ECONNRESET'}));
     return;
+   }
+   if(content?.testBody!==undefined){
+    response.emit('data',content.testBody);response.emit('end');return;
    }
    if(content?.testInvalidJSON){
     response.emit('data','not-json');response.emit('end');return;
@@ -107,7 +114,7 @@ async function withServer(model,run,config={},source=serverSource){
   });
   return request;
  }};
- const fixtures={http:proxyHttp,https:mockArk,'./ai-catalog':require('../../ai-catalog'),fs:auditedFs,path,'dotenv':{config(){}},'sqlite3':{verbose:()=>({Database:function(){return db=new sqlite.Database(':memory:');}})}};
+ const fixtures={http:proxyHttp,https:mockArk,'node:crypto':require('node:crypto'),'./ai-catalog':require('../../ai-catalog'),fs:auditedFs,path,'dotenv':{config(){}},'sqlite3':{verbose:()=>({Database:function(){return db=new sqlite.Database(':memory:');}})}};
  function send(target,method='GET',data,overrides={}){
   let req;
   const promise=new Promise((resolve,reject)=>{
@@ -130,7 +137,7 @@ async function withServer(model,run,config={},source=serverSource){
  try{
   vm.runInNewContext(source,{
    require:id=>{assert.ok(Object.hasOwn(fixtures,id),'unexpected runtime dependency');return fixtures[id];},
-   __dirname:workdir,process:{env:{ARK_API_KEY:safeKey,ARK_MODEL:model,...config}},URL,URLSearchParams,Buffer,AbortController,Date:FixtureDate,setTimeout,clearTimeout,console:{log(...args){usage.push(args);},error(){}}
+   __dirname:workdir,process:{env:{ARK_API_KEY:safeKey,ARK_MODEL:model,...config}},URL,URLSearchParams,Buffer,AbortController,Date:FixtureDate,performance,setTimeout,clearTimeout,console:{log(...args){usage.push(args);},error(){}}
   });
   await opened;
   upstream=()=> 'Fixture answer';
