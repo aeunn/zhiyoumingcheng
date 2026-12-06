@@ -2,16 +2,16 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const { createAIChatPlan, formatAIChatAnswer } = require('./ai-catalog');
 const sqlite3 = require('sqlite3').verbose();
 require('dotenv').config();
 
 const PORT = process.env.PORT || 8080;
 
-const AMAP_KEY = '172d909ad5d87f9e74cf916da65feddb';
+const AMAP_SERVER_KEY = process.env.AMAP_SERVER_KEY?.trim();
 
 // 豆包 AI 配置
 const ARK_API_KEY = process.env.ARK_API_KEY;
-const ARK_BASE_URL = 'https://ark.cn-beijing.volces.com';
 const ARK_MODEL = process.env.ARK_MODEL;
 
 const db = new sqlite3.Database('favorites.db');
@@ -32,19 +32,18 @@ db.run(`
     )
 `);
 
-const mimeTypes = {
-    '.html': 'text/html',
-    '.js': 'text/javascript',
-    '.css': 'text/css',
-    '.json': 'application/json',
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.gif': 'image/gif',
-    '.svg': 'image/svg+xml',
-    '.ico': 'image/x-icon'
-};
+const publicRoot = fs.realpathSync(__dirname);
+const homePage = ['index.html', 'text/html; charset=utf-8'];
+const publicFiles = new Map([
+    ['/', homePage],
+    ['/index.html', homePage],
+    ['/main.js', ['main.js', 'text/javascript; charset=utf-8']],
+    ['/i18n.js', ['i18n.js', 'text/javascript; charset=utf-8']],
+    ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+    ['/data/attractions.geojson', ['data/attractions.geojson', 'application/geo+json']]
+]);
 
-function generateAirQuality(lon, lat) {
+function generateAirQuality() {
     const aqi = Math.floor(Math.random() * 150) + 30;
     const pm25 = Math.floor(Math.random() * 80) + 10;
     const pm10 = Math.floor(Math.random() * 100) + 20;
@@ -124,7 +123,7 @@ function generateAirQuality(lon, lat) {
     };
 }
 
-function generateMockReviews(attractionName, lang = 'zh-CN') {
+function generateMockReviews(lang = 'zh-CN') {
     const reviewTemplatesByLang = {
         'zh-CN': {
             templates: [
@@ -234,7 +233,355 @@ function generateMockReviews(attractionName, lang = 'zh-CN') {
     }));
 }
 
-const server = http.createServer((req, res) => {
+
+function positiveIntSetting(name, fallback) {
+    const value = Number(process.env[name]);
+    return Number.isSafeInteger(value) && value > 0 && value <= 2147483647 ? value : fallback;
+}
+
+const aiLimits = {
+    messageChars: positiveIntSetting('AI_MAX_MESSAGE_CHARS', 2000),
+    bodyBytes: positiveIntSetting('AI_MAX_BODY_BYTES', 256 * 1024),
+    requestsPerMinute: positiveIntSetting('AI_REQUESTS_PER_MINUTE', 6),
+    clientConcurrency: positiveIntSetting('AI_CLIENT_CONCURRENCY', 1),
+    globalConcurrency: positiveIntSetting('AI_GLOBAL_CONCURRENCY', 3),
+    upstreamTimeoutMs: positiveIntSetting('AI_UPSTREAM_TIMEOUT_MS', 60000),
+    dailyCalls: positiveIntSetting('AI_DAILY_CALL_LIMIT', 60)
+};
+const favoritesBodyBytes = positiveIntSetting('FAVORITES_MAX_BODY_BYTES', 32 * 1024);
+const bodyTimeoutMs = positiveIntSetting('REQUEST_BODY_TIMEOUT_MS', 15000);
+const aiAllowedOrigins = new Set((process.env.AI_ALLOWED_ORIGINS || '')
+    .split(',').map(origin => origin.trim().replace(/\/$/, '')).filter(Boolean));
+const aiClients = new Map();
+const rateWindowMs = 60000;
+const maxTrackedAiClients = 4096;
+let aiInFlight = 0;
+let nextAiClientSweep = 0;
+let aiDay;
+
+function isAiOriginAllowed(req) {
+    const origin = req.headers.origin;
+    if (origin === undefined) return true;
+    try {
+        const url = new URL(origin);
+        return ['http:', 'https:'].includes(url.protocol) && url.origin === origin &&
+            (aiAllowedOrigins.has(origin) || url.host === req.headers.host?.toLowerCase());
+    } catch {
+        return false;
+    }
+}
+
+function readJsonBody(req, res, limit) {
+    if (Number(req.headers['content-length']) > limit) return Promise.resolve({ status: 413 });
+    return new Promise(resolve => {
+        const chunks = [];
+        let size = 0;
+        let done = false;
+        const timer = setTimeout(() => finish({ status: 408 }), bodyTimeoutMs);
+
+        function finish(result) {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            req.off('data', onData);
+            req.off('end', onEnd);
+            req.off('aborted', onClose);
+            res.off('close', onClose);
+            if (result.status === 413 || result.status === 408) req.pause();
+            chunks.length = 0;
+            resolve(result);
+        }
+        function onData(chunk) {
+            size += chunk.length;
+            if (size > limit) return finish({ status: 413 });
+            chunks.push(chunk);
+        }
+        function onEnd() {
+            try {
+                finish({ value: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+            } catch {
+                finish({ status: 400 });
+            }
+        }
+        function onClose() {
+            finish({ cancelled: true });
+        }
+
+        req.on('data', onData);
+        req.once('end', onEnd);
+        req.once('aborted', onClose);
+        req.once('error', onClose);
+        res.once('close', onClose);
+    });
+}
+
+function admitAiClient(address) {
+    const now = Date.now();
+    if (now >= nextAiClientSweep) {
+        for (const [ip, client] of aiClients) {
+            if (!client.active && (client.hits.at(-1) ?? -Infinity) <= now - rateWindowMs) aiClients.delete(ip);
+        }
+        nextAiClientSweep = now + rateWindowMs;
+    }
+    let client = aiClients.get(address);
+    if (client) client.hits = client.hits.filter(time => time > now - rateWindowMs);
+    if ((client?.hits.length ?? 0) >= aiLimits.requestsPerMinute) {
+        return { error: 'AI_RATE_LIMITED', retryAfter: Math.ceil((client.hits[0] + rateWindowMs - now) / 1000) };
+    }
+    if ((client?.active ?? 0) >= aiLimits.clientConcurrency) return { error: 'AI_CLIENT_BUSY' };
+    if (aiInFlight >= aiLimits.globalConcurrency || (!client && aiClients.size >= maxTrackedAiClients)) {
+        return { error: 'AI_SERVER_BUSY' };
+    }
+    if (!client) {
+        client = { hits: [], active: 0 };
+        aiClients.set(address, client);
+    }
+    client.hits.push(now);
+    client.active++;
+    aiInFlight++;
+    return { client };
+}
+
+function nextAiCall() {
+    const date = new Date().toISOString().slice(0, 10);
+    if (aiDay?.date !== date) aiDay = { date, calls: 0, reportedCalls: 0, reportedTokens: 0 };
+    if (aiDay.calls >= aiLimits.dailyCalls) return null;
+    aiDay.calls++;
+    return aiDay;
+}
+
+function recordAiUsage(day, usage) {
+    const isCount = value => Number.isSafeInteger(value) && value >= 0;
+    const tokens = isCount(usage?.total_tokens) ? usage.total_tokens :
+        isCount(usage?.prompt_tokens) && isCount(usage?.completion_tokens)
+            ? usage.prompt_tokens + usage.completion_tokens : null;
+    if (!isCount(tokens)) return;
+    day.reportedCalls++;
+    day.reportedTokens += tokens;
+    console.log('AI usage UTC', { ...day });
+}
+
+const aiErrors = {
+    AI_ORIGIN_DENIED: [403, '当前页面来源未获授权，请从已允许的站点打开 AI 助手。'],
+    AI_METHOD: [405, 'AI 问答只支持 POST 请求。'],
+    AI_CONTENT_TYPE: [415, 'AI 请求应使用 JSON 格式。'],
+    AI_INVALID_REQUEST: [400, '问题或景点目录格式不正确，请刷新页面后重试。'],
+    AI_MESSAGE_REQUIRED: [400, '请输入问题。'],
+    AI_MESSAGE_TOO_LONG: [400, '问题过长，请缩短至 ' + aiLimits.messageChars + ' 个字符以内。'],
+    AI_BODY_TOO_LARGE: [413, '本次问题和景点目录超过服务可接收的大小。请联系维护人员调整限制。'],
+    AI_UPLOAD_TIMEOUT: [408, '发送请求超时，请检查网络后重试。'],
+    AI_RATE_LIMITED: [429, '请求过于频繁，请稍等片刻再发送。'],
+    AI_CLIENT_BUSY: [429, '上一条消息仍在处理中，请稍候。'],
+    AI_SERVER_BUSY: [503, 'AI 服务正忙，请稍后重试。'],
+    AI_DAILY_BUDGET: [429, '今日 AI 调用预算已用完，将在 UTC 零点重置。'],
+    AI_TIMEOUT: [504, 'AI 回答超时，请稍后重试。'],
+    AI_NOT_CONFIGURED: [503, 'AI 服务尚未就绪，请联系维护人员。'],
+    AI_UPSTREAM_UNAVAILABLE: [502, 'AI 上游服务暂不可用，请稍后重试。'],
+    AI_UPSTREAM_BUSY: [503, 'AI 上游服务正忙，请稍后重试。'],
+    AI_QUOTA_EXHAUSTED: [429, '火山方舟额度已用完或已达到模型用量上限，请检查免费额度和服务状态。'],
+    AI_ENDPOINT_PAUSED: [503, '火山方舟模型接入点已暂停，请联系维护人员。']
+};
+
+function upstreamAiError(code, status) {
+    if (['QuotaExceeded', 'SetLimitExceeded', 'AccountQuotaExceeded', 'ModelAccountTpdRateLimitExceeded'].includes(code)) {
+        return 'AI_QUOTA_EXHAUSTED';
+    }
+    if (code === 'InvalidEndpoint.ClosedEndpoint') return 'AI_ENDPOINT_PAUSED';
+    return status === 429 ? 'AI_UPSTREAM_BUSY' : 'AI_UPSTREAM_UNAVAILABLE';
+}
+
+function requestArk(plan, retry, day, timeout, signal) {
+    const messages = retry ? [...plan.messages, {
+        role: 'user',
+        content: '请换一组有把握的系统外参考，严格返回 JSON：{"places":[{"name":"真实景点名称","city":"城市"}]}。'
+    }] : plan.messages;
+    const postData = JSON.stringify({
+        model: ARK_MODEL,
+        messages,
+        max_tokens: plan.mode === 'general' ? 800 : 400,
+        temperature: 0.7,
+        ...(ARK_MODEL === 'doubao-seed-2-1-lite-260915' ? { thinking: { type: 'disabled' } } : {})
+    });
+    const options = {
+        hostname: 'ark.cn-beijing.volces.com',
+        path: '/api/v3/chat/completions',
+        method: 'POST',
+        headers: {
+            Authorization: 'Bearer ' + ARK_API_KEY,
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(postData)
+        }
+    };
+
+    return new Promise(resolve => {
+        let upstream;
+        let done = false;
+        const timer = setTimeout(() => stop({ error: 'AI_TIMEOUT' }), timeout);
+
+        function finish(result) {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            signal.removeEventListener('abort', onAbort);
+            resolve(result);
+        }
+        function stop(result) {
+            finish(result);
+            upstream?.destroy();
+        }
+        function onAbort() {
+            stop({ cancelled: true });
+        }
+        function unavailable() {
+            finish({ error: 'AI_UPSTREAM_UNAVAILABLE' });
+        }
+
+        if (signal.aborted) return onAbort();
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+            upstream = https.request(options, response => {
+                let body = '';
+                let size = 0;
+                response.setEncoding('utf8');
+                response.on('data', chunk => {
+                    if (done) return;
+                    size += Buffer.byteLength(chunk);
+                    if (size > 256 * 1024) return stop({ error: 'AI_UPSTREAM_UNAVAILABLE' });
+                    body += chunk;
+                });
+                response.once('error', unavailable);
+                response.once('aborted', unavailable);
+                response.once('end', () => {
+                    if (done) return;
+                    let result;
+                    try {
+                        result = JSON.parse(body);
+                    } catch {
+                        return finish({ error: upstreamAiError(undefined, response.statusCode) });
+                    }
+
+                    recordAiUsage(day, result?.usage);
+                    const content = result?.choices?.[0]?.message?.content;
+                    if (response.statusCode < 200 || response.statusCode >= 300 ||
+                        typeof content !== 'string' || !content.trim() || content.includes(ARK_API_KEY)) {
+                        return finish({ error: upstreamAiError(result?.error?.code, response.statusCode) });
+                    }
+                    finish({ content });
+                });
+            });
+            upstream.once('error', unavailable);
+            upstream.end(postData);
+        } catch {
+            unavailable();
+        }
+    });
+}
+
+async function handleAiChat(req, res, capabilities) {
+    function reply(status, payload, headers = {}) {
+        if (res.destroyed || res.writableEnded) return;
+        if (ARK_API_KEY && payload.answer?.includes(ARK_API_KEY)) return reject('AI_UPSTREAM_UNAVAILABLE');
+        if (status >= 400 && !req.complete) res.setHeader('Connection', 'close');
+        res.writeHead(status, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            ...headers
+        });
+        res.end(JSON.stringify({ ...payload, catalogProtocol: 'zhiyou-catalog-v1' }));
+    }
+    function reject(code, headers) {
+        const [status, error] = aiErrors[code];
+        return reply(status, { success: false, code, error }, headers);
+    }
+
+    res.setHeader('Vary', 'Origin');
+    if (!isAiOriginAllowed(req)) return reject('AI_ORIGIN_DENIED');
+    if (req.headers.origin) res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+    res.setHeader('Access-Control-Expose-Headers', 'Retry-After');
+    if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type, Cache-Control'
+        });
+        res.end();
+        return;
+    }
+    if (req.method === 'GET' && capabilities === 'catalog') return reply(200, { success: true });
+    if (req.method !== 'POST') return reject('AI_METHOD', { Allow: 'GET, POST, OPTIONS' });
+    if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+        return reject('AI_CONTENT_TYPE');
+    }
+
+    // Only the TCP peer is trusted. A reverse proxy is one shared peer until a trusted gateway is configured.
+    const admission = admitAiClient(req.socket.remoteAddress || 'unknown');
+    if (admission.error) {
+        return reject(admission.error, admission.retryAfter ? { 'Retry-After': admission.retryAfter } : undefined);
+    }
+
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    res.once('close', onClose);
+    try {
+        const input = await readJsonBody(req, res, aiLimits.bodyBytes);
+        if (input.cancelled || controller.signal.aborted) return;
+        if (input.status === 413) return reject('AI_BODY_TOO_LARGE');
+        if (input.status === 408) return reject('AI_UPLOAD_TIMEOUT');
+        const requestData = input.value;
+        if (!requestData || typeof requestData !== 'object' || Array.isArray(requestData) ||
+            typeof requestData.message !== 'string') return reject('AI_INVALID_REQUEST');
+
+        const { context } = requestData;
+        if (context !== undefined && (!context || typeof context !== 'object' || Array.isArray(context) ||
+            (context.attractions !== undefined && !Array.isArray(context.attractions)))) {
+            return reject('AI_INVALID_REQUEST');
+        }
+        const message = requestData.message.trim();
+        if (!message) return reject('AI_MESSAGE_REQUIRED');
+        if ([...message].length > aiLimits.messageChars) return reject('AI_MESSAGE_TOO_LONG');
+
+        const plan = createAIChatPlan(message, context);
+        const catalog = {
+            mode: plan.mode,
+            received: plan.received,
+            valid: plan.valid,
+            eligible: plan.eligible,
+            sent: plan.candidates?.length ?? plan.referenceCount ?? 0
+        };
+        if (plan.answer) return reply(200, { success: true, answer: plan.answer, catalog });
+        if (!ARK_API_KEY || !ARK_MODEL) return reject('AI_NOT_CONFIGURED');
+
+        const deadline = Date.now() + aiLimits.upstreamTimeoutMs;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) return reject('AI_TIMEOUT');
+            const day = nextAiCall();
+            if (!day) return reject('AI_DAILY_BUDGET');
+            const upstream = await requestArk(plan, attempt > 0, day, remaining, controller.signal);
+            if (upstream.cancelled || controller.signal.aborted) return;
+            if (upstream.error) return reject(upstream.error);
+
+            const rendered = formatAIChatAnswer(plan, upstream.content);
+            if (rendered) return reply(200, {
+                success: true,
+                answer: rendered.answer,
+                catalog: { ...catalog, ids: rendered.ids, fallback: rendered.fallback }
+            });
+        }
+        return reply(200, {
+            success: true,
+            answer: '本次未取得可用的系统外景点建议，请尝试指定城市或类别后重试。',
+            catalog
+        });
+    } catch {
+        return reject('AI_UPSTREAM_UNAVAILABLE');
+    } finally {
+        res.off('close', onClose);
+        admission.client.active--;
+        aiInFlight--;
+    }
+}
+
+const server = http.createServer(async (req, res) => {
     try {
                 const corsHeaders = {
             'Access-Control-Allow-Origin': '*',
@@ -242,160 +589,15 @@ const server = http.createServer((req, res) => {
             'Access-Control-Allow-Headers': 'Content-Type, Authorization'
         };
 
-        if (req.method === 'OPTIONS') {
-            res.writeHead(204, corsHeaders);
-            res.end();
+        const requestPath = req.url.split('?', 1)[0];
+        if (requestPath === '/api/chat') {
+            const query = new URLSearchParams(req.url.slice(requestPath.length));
+            await handleAiChat(req, res, query.get('capabilities'));
             return;
         }
-                // AI 智能问答接口
-        if (req.url.startsWith('/api/chat')) {
-            if (req.method !== 'POST') {
-                res.writeHead(405, {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                });
-                res.end(JSON.stringify({
-                    success: false,
-                    error: '只支持 POST 请求'
-                }));
-                return;
-            }
-
-            let body = '';
-
-            req.on('data', chunk => {
-                body += chunk;
-            });
-
-            req.on('end', () => {
-                let requestData = {};
-
-                try {
-                    requestData = JSON.parse(body || '{}');
-                } catch (e) {
-                    res.writeHead(400, {
-                        'Content-Type': 'application/json',
-                        'Access-Control-Allow-Origin': '*'
-                    });
-                    res.end(JSON.stringify({
-                        success: false,
-                        error: '请求内容不是 JSON'
-                    }));
-                    return;
-                }
-
-                const message = requestData.message || '';
-
-                if (!message.trim()) {
-                    res.writeHead(400, {
-                        'Content-Type': 'application/json',
-                        'Access-Control-Allow-Origin': '*'
-                    });
-                    res.end(JSON.stringify({
-                        success: false,
-                        error: '请输入问题'
-                    }));
-                    return;
-                }
-
-                if (!ARK_API_KEY || !ARK_MODEL) {
-                    res.writeHead(500, {
-                        'Content-Type': 'application/json',
-                        'Access-Control-Allow-Origin': '*'
-                    });
-                    res.end(JSON.stringify({
-                        success: false,
-                        error: '没有配置 ARK_API_KEY 或 ARK_MODEL，请检查 .env 文件'
-                    }));
-                    return;
-                }
-
-                const postData = JSON.stringify({
-                    model: ARK_MODEL,
-                    messages: [
-                        {
-                            role: 'system',
-                            content: '你是“智游名城”文旅系统的 AI 助手，擅长景点推荐、路线规划、空间分析结果解读，请用简洁中文回答。'
-                        },
-                        {
-                            role: 'user',
-                            content: message
-                        }
-                    ],
-                    max_tokens: 800,
-                    temperature: 0.7
-                });
-
-                const options = {
-                    hostname: 'ark.cn-beijing.volces.com',
-                    path: '/api/v3/chat/completions',
-                    method: 'POST',
-                    headers: {
-                        'Authorization': 'Bearer ' + ARK_API_KEY,
-                        'Content-Type': 'application/json',
-                        'Content-Length': Buffer.byteLength(postData)
-                    }
-                };
-
-                const aiReq = https.request(options, aiRes => {
-                    let aiData = '';
-
-                    aiRes.on('data', chunk => {
-                        aiData += chunk;
-                    });
-
-                    aiRes.on('end', () => {
-                        try {
-                            const result = JSON.parse(aiData);
-
-                            const answer =
-                                result.choices &&
-                                result.choices[0] &&
-                                result.choices[0].message
-                                    ? result.choices[0].message.content
-                                    : 'AI 没有返回有效内容。';
-
-                            res.writeHead(200, {
-                                'Content-Type': 'application/json',
-                                'Access-Control-Allow-Origin': '*'
-                            });
-
-                            res.end(JSON.stringify({
-                                success: true,
-                                answer: answer,
-                                data: result
-                            }));
-                        } catch (e) {
-                            res.writeHead(500, {
-                                'Content-Type': 'application/json',
-                                'Access-Control-Allow-Origin': '*'
-                            });
-
-                            res.end(JSON.stringify({
-                                success: false,
-                                error: 'AI 返回解析失败',
-                                raw: aiData
-                            }));
-                        }
-                    });
-                });
-
-                aiReq.on('error', err => {
-                    res.writeHead(500, {
-                        'Content-Type': 'application/json',
-                        'Access-Control-Allow-Origin': '*'
-                    });
-
-                    res.end(JSON.stringify({
-                        success: false,
-                        error: 'AI 请求失败：' + err.message
-                    }));
-                });
-
-                aiReq.write(postData);
-                aiReq.end();
-            });
-
+        if (req.method === 'OPTIONS' && req.url.startsWith('/api/')) {
+            res.writeHead(204, corsHeaders);
+            res.end();
             return;
         }
         if (req.url.startsWith('/api/airquality')) {
@@ -411,7 +613,11 @@ const server = http.createServer((req, res) => {
             
             function getAirQuality(lon, lat) {
                 return new Promise((resolve, reject) => {
-                    const geoPath = `/v3/geocode/geo?location=${lon},${lat}&key=${AMAP_KEY}`;
+                    if (!AMAP_SERVER_KEY) {
+                        reject(new Error('AMap Web Service key is not configured'));
+                        return;
+                    }
+                    const geoPath = `/v3/geocode/geo?location=${lon},${lat}&key=${AMAP_SERVER_KEY}`;
                     const geoOptions = {
                         hostname: 'restapi.amap.com',
                         path: geoPath,
@@ -419,7 +625,7 @@ const server = http.createServer((req, res) => {
                         timeout: 10000
                     };
                     
-                    const geoReq = http.request(geoOptions, (geoRes) => {
+                    const geoReq = https.request(geoOptions, (geoRes) => {
                         let geoData = '';
                         geoRes.on('data', (chunk) => { geoData += chunk; });
                         geoRes.on('end', () => {
@@ -428,7 +634,7 @@ const server = http.createServer((req, res) => {
                                 if (geoResult.status === '1' && geoResult.geocodes && geoResult.geocodes.length > 0) {
                                     const cityCode = geoResult.geocodes[0].citycode;
                                     
-                                    const aqiPath = `/v3/weather/utf8/air/${cityCode}?key=${AMAP_KEY}`;
+                                    const aqiPath = `/v3/weather/utf8/air/${cityCode}?key=${AMAP_SERVER_KEY}`;
                                     const aqiOptions = {
                                         hostname: 'restapi.amap.com',
                                         path: aqiPath,
@@ -436,7 +642,7 @@ const server = http.createServer((req, res) => {
                                         timeout: 10000
                                     };
                                     
-                                    const aqiReq = http.request(aqiOptions, (aqiRes) => {
+                                    const aqiReq = https.request(aqiOptions, (aqiRes) => {
                                         let aqiData = '';
                                         aqiRes.on('data', (chunk) => { aqiData += chunk; });
                                         aqiRes.on('end', () => {
@@ -511,8 +717,8 @@ const server = http.createServer((req, res) => {
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify(airQuality));
                 })
-                .catch(err => {
-                    const airQuality = generateAirQuality(lon, lat);
+                .catch(() => {
+                    const airQuality = generateAirQuality();
                     airQuality.source = 'demo';
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify(airQuality));
@@ -527,7 +733,11 @@ const server = http.createServer((req, res) => {
             
             function getRealWeather(lon, lat) {
                 return new Promise((resolve, reject) => {
-                    const weatherPath = `/v3/weather/geo.json?key=${AMAP_KEY}&location=${lon},${lat}`;
+                    if (!AMAP_SERVER_KEY) {
+                        reject(new Error('AMap Web Service key is not configured'));
+                        return;
+                    }
+                    const weatherPath = `/v3/weather/geo.json?key=${AMAP_SERVER_KEY}&location=${lon},${lat}`;
                     const weatherOptions = {
                         hostname: 'restapi.amap.com',
                         path: weatherPath,
@@ -535,7 +745,7 @@ const server = http.createServer((req, res) => {
                         timeout: 10000
                     };
                     
-                    const req = http.request(weatherOptions, (response) => {
+                    const req = https.request(weatherOptions, (response) => {
                         let data = '';
                         response.on('data', (chunk) => { data += chunk; });
                         response.on('end', () => {
@@ -578,7 +788,7 @@ const server = http.createServer((req, res) => {
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify(weather));
                 })
-                .catch(err => {
+                .catch(() => {
                     const weatherConditions = [
                         { text: '晴', icon: '☀️', temp: [15, 32] },
                         { text: '多云', icon: '⛅', temp: [18, 28] },
@@ -625,10 +835,16 @@ const server = http.createServer((req, res) => {
                 return;
             }
             
+            if (!AMAP_SERVER_KEY) {
+                res.writeHead(503, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: '高德 Web 服务密钥未配置' }));
+                return;
+            }
+
             console.log(`Route request: origin=${origin}, destination=${destination}, waypoints=${waypoints}, strategy=${strategy}, traffic=${traffic}`);
             
             function getRoute(originCoord, destCoord, waypointsParam, callback) {
-                let path = `/v3/direction/driving?origin=${originCoord}&destination=${destCoord}&strategy=${strategy}&key=${AMAP_KEY}&traffic=1`;
+                let path = `/v3/direction/driving?origin=${originCoord}&destination=${destCoord}&strategy=${strategy}&key=${AMAP_SERVER_KEY}&traffic=1`;
                 if (waypointsParam) {
                     path += `&waypoints=${waypointsParam}`;
                 }
@@ -640,7 +856,7 @@ const server = http.createServer((req, res) => {
                     timeout: 15000
                 };
                 
-                const amapReq = http.request(requestOptions, (response) => {
+                const amapReq = https.request(requestOptions, (response) => {
                     let data = '';
                     response.on('data', (chunk) => { data += chunk; });
                     response.on('end', () => {
@@ -676,10 +892,10 @@ const server = http.createServer((req, res) => {
                     res.end(JSON.stringify(result));
                 });
             } else {
-                const geocodePath = `/v3/geocode/geo?address=${encodeURIComponent(origin)}&key=${AMAP_KEY}`;
+                const geocodePath = `/v3/geocode/geo?address=${encodeURIComponent(origin)}&key=${AMAP_SERVER_KEY}`;
                 console.log(`Geocoding address: ${origin}`);
                 
-                const geocodeReq = http.request({
+                const geocodeReq = https.request({
                     hostname: 'restapi.amap.com',
                     path: geocodePath,
                     method: 'GET',
@@ -728,7 +944,8 @@ const server = http.createServer((req, res) => {
             return;
         }
         
-        if (req.url.startsWith('/api/favorites')) {
+        const favoritesPath = req.url.split('?', 1)[0];
+        if (favoritesPath === '/api/favorites') {
             const url = new URL(req.url, `http://localhost:${PORT}`);
             
             if (req.method === 'GET') {
@@ -745,45 +962,54 @@ const server = http.createServer((req, res) => {
             }
             
             if (req.method === 'POST') {
-                let body = '';
-                req.on('data', chunk => { body += chunk; });
-                req.on('end', () => {
-                    try {
-                        const data = JSON.parse(body);
-                        db.run(`
-                            INSERT OR REPLACE INTO favorites 
-                            (attraction_id, name, description, category, address, rating, history, poetry, coordinates)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        `, [
-                            data.attraction_id,
-                            data.name,
-                            data.description || null,
-                            data.category || null,
-                            data.address || null,
-                            data.rating || null,
-                            data.history || null,
-                            data.poetry || null,
-                            data.coordinates || null
-                        ], function(err) {
-                            if (err) {
-                                res.writeHead(500, { 'Content-Type': 'application/json' });
-                                res.end(JSON.stringify({ error: err.message }));
-                            } else {
-                                res.writeHead(200, { 'Content-Type': 'application/json' });
-                                res.end(JSON.stringify({ success: true }));
-                            }
-                        });
-                    } catch (e) {
+                const input = await readJsonBody(req, res, favoritesBodyBytes);
+                if (input.cancelled) return;
+                if (input.status) {
+                    const error = input.status === 413 ? 'Request body too large' :
+                        input.status === 408 ? 'Request body timed out' : 'Invalid JSON';
+                    if (!req.complete) res.setHeader('Connection', 'close');
+                    res.writeHead(input.status, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ error }));
+                    return;
+                }
+                const data = input.value;
+                const id = data?.attraction_id;
+                const validId = (typeof id === 'string' && id.trim()) || Number.isFinite(id);
+                if (!validId || typeof data.name !== 'string' || !data.name.trim()) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ error: 'Missing or invalid attraction_id or name' }));
+                    return;
+                }
+
+                db.run(`
+                    INSERT OR REPLACE INTO favorites
+                    (attraction_id, name, description, category, address, rating, history, poetry, coordinates)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `, [
+                    data.attraction_id,
+                    data.name,
+                    data.description || null,
+                    data.category || null,
+                    data.address || null,
+                    data.rating || null,
+                    data.history || null,
+                    data.poetry || null,
+                    data.coordinates || null
+                ], function(err) {
+                    if (err) {
                         res.writeHead(500, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ error: e.message }));
+                        res.end(JSON.stringify({ error: err.message }));
+                    } else {
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ success: true }));
                     }
                 });
                 return;
             }
-            
+
             if (req.method === 'DELETE') {
                 const attractionId = url.searchParams.get('attraction_id');
-                if (!attractionId) {
+                if (!attractionId?.trim()) {
                     res.writeHead(400, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({ error: 'Missing attraction_id' }));
                     return;
@@ -799,11 +1025,26 @@ const server = http.createServer((req, res) => {
                 });
                 return;
             }
+            res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'GET, POST, DELETE' });
+            res.end(JSON.stringify({ error: 'Method not allowed' }));
+            return;
         }
-        
-        if (req.url.startsWith('/api/favorites/check')) {
+
+        if (favoritesPath === '/api/favorites/check') {
+            if (req.method !== 'GET') {
+                res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'GET' });
+                res.end(JSON.stringify({ error: 'Method not allowed' }));
+                return;
+            }
+
             const url = new URL(req.url, `http://localhost:${PORT}`);
             const attractionId = url.searchParams.get('attraction_id');
+            if (!attractionId?.trim()) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Missing attraction_id' }));
+                return;
+            }
+
             db.get('SELECT * FROM favorites WHERE attraction_id = ?', [attractionId], (err, favorite) => {
                 if (err) {
                     res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -819,7 +1060,6 @@ const server = http.createServer((req, res) => {
         if (req.url.startsWith('/api/poi/detail')) {
             const url = new URL(req.url, `http://localhost:${PORT}`);
             const name = url.searchParams.get('name');
-            const location = url.searchParams.get('location');
             const lang = url.searchParams.get('lang') || 'zh-CN';
             
             if (!name) {
@@ -828,16 +1068,20 @@ const server = http.createServer((req, res) => {
                 return;
             }
             
-            function getPOIDetail(name, location) {
+            function getPOIDetail(name) {
                 return new Promise((resolve, reject) => {
+                    if (!AMAP_SERVER_KEY) {
+                        reject(new Error('AMap Web Service key is not configured'));
+                        return;
+                    }
                     const poiOptions = {
                         hostname: 'restapi.amap.com',
-                        path: `/v3/place/detail?keywords=${encodeURIComponent(name)}&key=${AMAP_KEY}&types=${encodeURIComponent('风景名胜|旅游景点')}&city=beijing&output=json`,
+                        path: `/v3/place/detail?keywords=${encodeURIComponent(name)}&key=${AMAP_SERVER_KEY}&types=${encodeURIComponent('风景名胜|旅游景点')}&city=beijing&output=json`,
                         method: 'GET',
                         timeout: 10000
                     };
                     
-                    const poiReq = http.request(poiOptions, (response) => {
+                    const poiReq = https.request(poiOptions, (response) => {
                         let data = '';
                         response.on('data', (chunk) => { data += chunk; });
                         response.on('end', () => {
@@ -863,9 +1107,9 @@ const server = http.createServer((req, res) => {
                 });
             }
             
-            getPOIDetail(name, location)
+            getPOIDetail(name)
                 .then(poiData => {
-                    const mockReviews = generateMockReviews(name, lang);
+                    const mockReviews = generateMockReviews(lang);
                     const reviews = {
                         poiInfo: poiData,
                         reviews: mockReviews,
@@ -875,8 +1119,8 @@ const server = http.createServer((req, res) => {
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify(reviews));
                 })
-                .catch(err => {
-                    const mockReviews = generateMockReviews(name, lang);
+                .catch(() => {
+                    const mockReviews = generateMockReviews(lang);
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({
                         reviews: mockReviews,
@@ -888,24 +1132,39 @@ const server = http.createServer((req, res) => {
             return;
         }
         
-        let filePath = path.join(__dirname, req.url === '/' ? 'index.html' : req.url);
-        
-        const ext = path.extname(filePath);
-        const contentType = mimeTypes[ext] || 'application/octet-stream';
-        
-        fs.readFile(filePath, (err, content) => {
-            if (err) {
-                if (err.code === 'ENOENT') {
-                    res.writeHead(404);
-                    res.end('404 Not Found', 'utf-8');
-                } else {
-                    res.writeHead(500);
-                    res.end('Server Error: ' + err.code, 'utf-8');
-                }
-            } else {
-                res.writeHead(200, { 'Content-Type': contentType });
-                res.end(content, 'utf-8');
+        const asset = publicFiles.get(req.url.split('?', 1)[0]);
+        if (!asset) {
+            res.writeHead(404);
+            res.end('404 Not Found', 'utf-8');
+            return;
+        }
+
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            res.writeHead(405, { Allow: 'GET, HEAD' });
+            res.end();
+            return;
+        }
+
+        const [relativePath, contentType] = asset;
+        const filePath = path.join(publicRoot, relativePath);
+        fs.realpath(filePath, (err, resolvedPath) => {
+            // Even allowlisted paths must point to their expected file on disk.
+            if (err || resolvedPath !== filePath) {
+                res.writeHead(404);
+                res.end('404 Not Found', 'utf-8');
+                return;
             }
+
+            fs.readFile(resolvedPath, (readError, content) => {
+                if (readError) {
+                    res.writeHead(readError.code === 'ENOENT' ? 404 : 500);
+                    res.end();
+                    return;
+                }
+
+                res.writeHead(200, { 'Content-Type': contentType });
+                res.end(content);
+            });
         });
     } catch (e) {
         console.error('Server error:', e.message);

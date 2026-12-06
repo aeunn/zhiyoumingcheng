@@ -243,7 +243,7 @@
         <button type="button" class="btn btn-warning w-100 mb-2" onclick="toggleHeatmap()">景点热力图</button>
         <button type="button" class="btn btn-info w-100 mb-2" onclick="startBufferAnalysis()">缓冲区分析</button>
         <button type="button" class="btn btn-outline-warning w-100 mb-2" onclick="startOverlayAnalysis()">叠加分析</button>
-        <button type="button" class="btn btn-success w-100" onclick="toggleClusterLayer()">聚类分析</button>
+        <button id="clusterToggleButton" type="button" class="btn btn-success w-100" aria-pressed="false" onclick="toggleClusterLayer()">聚类分析</button>
     </div>
 
     <div class="right-result-title">更多结果信息</div>
@@ -354,7 +354,7 @@
     旅游路线成本估算
 </button>
 
-    <button type="button" class="btn btn-outline-secondary btn-sm w-100" onclick="clearBusinessExpansionLayer()">
+    <button type="button" class="btn btn-outline-secondary btn-sm w-100" onclick="clearAnalysisLayers()">
         清除分析图层
     </button>
 </div>
@@ -527,6 +527,6 @@
 <script src="https://webapi.amap.com/maps?v=2.0&key=aa2a6076ae3e7bb673d8f1a6c097249f&plugin=AMap.Driving,AMap.Weather"></script>
 
 <script src="i18n.js"></script>
-<script src="main.js"></script>
+<script src="main.js?v=bug05-clear"></script>
 </body>
 </html>

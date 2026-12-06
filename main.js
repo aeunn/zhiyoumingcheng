@@ -1,8 +1,10 @@
 // =====================================================
 // GitHub Pages 静态部署兼容补丁 V2
-// 作用：让路线规划、模拟轨迹、用户点评在 GitHub Pages 上也能运行
+// 作用：为静态部署保留点评、收藏状态、天气和空气质量兼容接口
 // 必须放在 main.js 最上面
 // =====================================================
+const originalFetch = window.fetch.bind(window);
+
 (function () {
     if (window.__githubPagesPatchInstalledV2) {
         return;
@@ -30,8 +32,6 @@
         }
     };
 
-    const originalFetch = window.fetch.bind(window);
-
     function makeJsonResponse(data) {
         return Promise.resolve(
             new Response(JSON.stringify(data), {
@@ -52,171 +52,6 @@
         } catch (e) {
             return '';
         }
-    }
-
-    // 判断是不是经纬度字符串，例如 117.98,30.00
-    function parseCoordinateText(text) {
-        if (!text) return null;
-
-        text = decodeURIComponent(String(text));
-
-        const parts = text.split(',');
-        if (parts.length !== 2) {
-            return null;
-        }
-
-        const lon = parseFloat(parts[0]);
-        const lat = parseFloat(parts[1]);
-
-        if (isNaN(lon) || isNaN(lat)) {
-            return null;
-        }
-
-        return [lon, lat];
-    }
-
-    // 根据景点名称找坐标
-    function findAttractionCoordinateByName(nameText) {
-        if (!nameText || typeof attractionsSource === 'undefined' || !attractionsSource) {
-            return null;
-        }
-
-        const keyword = decodeURIComponent(String(nameText)).trim();
-
-        if (!keyword) {
-            return null;
-        }
-
-        const feature = attractionsSource.getFeatures().find(function (item) {
-            const name =
-                item.get('name') ||
-                item.get('title') ||
-                item.get('名称') ||
-                '';
-
-            return name === keyword || name.indexOf(keyword) !== -1 || keyword.indexOf(name) !== -1;
-        });
-
-        if (feature && feature.getGeometry()) {
-            return feature.getGeometry().getCoordinates();
-        }
-
-        return null;
-    }
-
-    // 把 origin / destination 变成坐标
-    function resolveRoutePoint(text) {
-        return (
-            parseCoordinateText(text) ||
-            findAttractionCoordinateByName(text) ||
-            null
-        );
-    }
-
-    // 计算两点之间的大概距离，单位米
-    function calculateDistanceMeters(coord1, coord2) {
-        if (typeof ol !== 'undefined' && ol.sphere && ol.sphere.getDistance) {
-            return ol.sphere.getDistance(coord1, coord2);
-        }
-
-        const dx = coord1[0] - coord2[0];
-        const dy = coord1[1] - coord2[1];
-        return Math.sqrt(dx * dx + dy * dy) * 111000;
-    }
-
-    // 生成一条稍微弯曲的模拟路线
-    function createMockRouteCoords(start, end, offsetRate) {
-        offsetRate = offsetRate || 0;
-
-        const coords = [];
-        const count = 24;
-
-        const dx = end[0] - start[0];
-        const dy = end[1] - start[1];
-
-        for (let i = 0; i <= count; i++) {
-            const t = i / count;
-
-            let lon = start[0] + dx * t;
-            let lat = start[1] + dy * t;
-
-            // 让线稍微弯一点，看起来不像完全直线
-            const curve = Math.sin(Math.PI * t) * 0.08;
-            lon += -dy * curve + offsetRate;
-            lat += dx * curve + offsetRate;
-
-            coords.push([Number(lon.toFixed(6)), Number(lat.toFixed(6))]);
-        }
-
-        return coords;
-    }
-
-    // 把坐标数组转成高德路线接口常见的 polyline 格式
-    function coordsToPolyline(coords) {
-        return coords.map(function (coord) {
-            return coord[0] + ',' + coord[1];
-        }).join(';');
-    }
-
-    // 生成模拟路线接口返回值
-    function createMockRouteResponse(urlText) {
-        const originText = getUrlParam(urlText, 'origin');
-        const destinationText = getUrlParam(urlText, 'destination');
-
-        let start = resolveRoutePoint(originText);
-        let end = resolveRoutePoint(destinationText);
-
-        // 如果实在解析不到，就用当前地图中心兜底
-        if (!start && typeof map !== 'undefined') {
-            start = map.getView().getCenter();
-        }
-
-        if (!end && typeof map !== 'undefined') {
-            const center = map.getView().getCenter();
-            end = [center[0] + 0.05, center[1] + 0.05];
-        }
-
-        if (!start || !end) {
-            start = [116.397, 39.908];
-            end = [116.407, 39.918];
-        }
-
-        const distance = calculateDistanceMeters(start, end);
-        const duration = Math.max(600, distance / 8);
-
-        const mainCoords = createMockRouteCoords(start, end, 0);
-        const altCoords = createMockRouteCoords(start, end, 0.015);
-
-        return {
-            status: '1',
-            info: 'GitHub Pages 静态模拟路线',
-            route: {
-                paths: [
-                    {
-                        distance: String(Math.round(distance)),
-                        duration: String(Math.round(duration)),
-                        steps: [
-                            {
-                                road: '模拟推荐路线',
-                                polyline: coordsToPolyline(mainCoords),
-                                traffic_status: 1
-                            }
-                        ]
-                    },
-                    {
-                        distance: String(Math.round(distance * 1.18)),
-                        duration: String(Math.round(duration * 1.25)),
-                        steps: [
-                            {
-                                road: '模拟备选路线',
-                                polyline: coordsToPolyline(altCoords),
-                                traffic_status: 2
-                            }
-                        ]
-                    }
-                ]
-            }
-        };
     }
 
     // 根据景点名生成本地模拟点评
@@ -268,11 +103,6 @@
 
         const lowerUrl = urlText.toLowerCase();
 
-        // 路线规划接口：路线规划和模拟轨迹都会用到它
-        if (lowerUrl.includes('api/route')) {
-            return makeJsonResponse(createMockRouteResponse(urlText));
-        }
-
         // 用户点评 / POI 详情接口
         if (lowerUrl.includes('api/poi/detail')) {
             return makeJsonResponse(createMockPoiDetailResponse(urlText));
@@ -280,32 +110,10 @@
 
         // 收藏状态检查接口：改成本地收藏夹检查
         if (lowerUrl.includes('api/favorites/check')) {
-            let attractionId = '';
-
-            try {
-                const query = urlText.split('?')[1] || '';
-                const params = new URLSearchParams(query);
-                attractionId = params.get('id') || params.get('attractionId') || params.get('name') || '';
-            } catch (e) {
-                attractionId = '';
-            }
-
-            let isFav = false;
-
-            try {
-                const favorites = JSON.parse(localStorage.getItem('zhiyou_mingcheng_favorites_final') || '[]');
-                isFav = favorites.some(function (item) {
-                    return String(item.id) === String(attractionId) || String(item.name) === String(attractionId);
-                });
-            } catch (e) {
-                isFav = false;
-            }
-
-            return makeJsonResponse({
-                success: true,
-                isFavorite: isFav,
-                favorite: isFav
-            });
+            const attractionId = getUrlParam(urlText, 'attraction_id') || getUrlParam(urlText, 'id') ||
+                getUrlParam(urlText, 'attractionId') || getUrlParam(urlText, 'name');
+            const isFav = Boolean(attractionId) && isFavorite(attractionId);
+            return makeJsonResponse({ success: true, isFavorite: isFav, favorite: isFav });
         }
 
         // 天气接口：静态模拟
@@ -349,8 +157,8 @@
     };
 })();
 let currentSelectedFeature = null;
+let attractionDetailVersion = 0;
 
-let isBufferAnalysisSelecting = false;
 window.isBufferAnalysisSelecting = false;
 window.bufferAnalysisResultLockUntil = 0;
 
@@ -359,9 +167,13 @@ window.isOverlayAnalysisDrawing = false;
 window.analysisResultLockUntil = 0;
 
 // 游客服务圈分析保护锁
-let isServiceCircleSelecting = false;
 window.isServiceCircleSelecting = false;
 window.serviceCircleResultLockUntil = 0;
+
+let bufferAnalysisSelectionKey = null;
+let serviceCircleSelectionKey = null;
+let overlayAnalysisInteraction = null;
+let analysisClearVersion = 0;
 
 window.currentSelectedFeature = null;
 window.lastAirQualityParams = null;
@@ -376,46 +188,6 @@ function formatDuration(seconds) {
     } else {
         return `${minutes}${tMinute}`;
     }
-}
-
-function getAttractionName(feature) {
-    if (!feature) return '';
-    const name = feature.get('name') || '';
-    
-    const langFieldMap = {
-        'en': 'name_en',
-        'zh-TW': 'name_zhTW',
-        'ko': 'name_ko',
-        'ja': 'name_ja'
-    };
-    
-    const langField = langFieldMap[window.currentLang];
-    if (langField) {
-        const translatedName = feature.get(langField);
-        if (translatedName) return translatedName;
-    }
-    
-    return name;
-}
-
-function getAttractionCategory(feature) {
-    if (!feature) return '';
-    const category = feature.get('category') || '';
-    
-    const langFieldMap = {
-        'en': 'category_en',
-        'zh-TW': 'category_zhTW',
-        'ko': 'category_ko',
-        'ja': 'category_ja'
-    };
-    
-    const langField = langFieldMap[window.currentLang];
-    if (langField) {
-        const translatedCategory = feature.get(langField);
-        if (translatedCategory) return translatedCategory;
-    }
-    
-    return category;
 }
 
 function getGeoJSONFeatureName(props) {
@@ -512,15 +284,6 @@ function getTrafficIcon(status) {
     </svg>`;
 }
 
-function getTrafficLabel(status) {
-    switch(status) {
-        case 1: return '畅行';
-        case 2: return '缓行';
-        case 3: return '拥堵';
-        case 4: return '严重拥堵';
-        default: return '';
-    }
-}
 
 const map = new ol.Map({
     target: 'map',
@@ -638,34 +401,6 @@ function loadWeather(lon, lat) {
         });
 }
 
-const baseLayers = {
-    osm: new ol.layer.Tile({
-        source: new ol.source.OSM(),
-        visible: true
-    }),
-
-    satellite: new ol.layer.Tile({
-        source: new ol.source.XYZ({
-            url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-        }),
-        visible: false
-    }),
-
-    gaode: new ol.layer.Tile({
-        source: new ol.source.XYZ({
-            url: 'https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}'
-        }),
-        visible: false
-    }),
-
-    gaodeSatellite: new ol.layer.Tile({
-        source: new ol.source.XYZ({
-            url: 'https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}'
-        }),
-        visible: false
-    })
-};
-
 // 多源底图配置
 const basemaps = {
     // 高德普通地图：默认显示，保证页面一打开就有底图
@@ -705,6 +440,14 @@ Object.values(basemaps).forEach(function(layer) {
 });
 
 const attractionsSource = new ol.source.Vector();
+const aiSourceRatings = new WeakMap();
+const aiImportedFeatures = new WeakSet();
+// 保存数据原始评分，避开地图展示逻辑后来写入的随机评分。
+attractionsSource.on('addfeature', ({ feature }) => {
+    if (!feature.get('randomRatingAssigned') && !aiSourceRatings.has(feature)) {
+        aiSourceRatings.set(feature, readAIAttractionRating(feature));
+    }
+});
 let attractionsFeaturesList = [];
 let attractionsLayer = new ol.layer.Vector({
     source: attractionsSource,
@@ -969,21 +712,21 @@ map.addLayer(trackMarkerLayer);
 let trackAnimation = null;
 let savedTracks = [];
 
+function createSimulatedTrackFeature(points) {
+    const feature = new ol.Feature({ geometry: new ol.geom.LineString(points) });
+    feature.setProperties({ type: 'simulated_track', name: '模拟轨迹' });
+    feature.setStyle(new ol.style.Style({
+        stroke: new ol.style.Stroke({ color: '#e91e63', width: 4, lineDash: [10, 6] })
+    }));
+    return feature;
+}
+
 fetch('data/attractions.geojson')
     .then(res => res.json())
     .then(data => {
         const features = new ol.format.GeoJSON().readFeatures(data);
         attractionsSource.addFeatures(features);
         attractionsFeaturesList = features;
-        
-        const menu = document.getElementById('attractionsMenu');
-        menu.innerHTML = '';
-        data.features.forEach(f => {
-            const props = f.properties;
-            const li = document.createElement('li');
-            li.innerHTML = `<a class="dropdown-item" href="#" onclick="queryAttraction(${props.id})">${props.name}</a>`;
-            menu.appendChild(li);
-        });
         
         updateAttractionsListContent(data.features);
         
@@ -1474,14 +1217,6 @@ function clearDraw() {
         map.removeInteraction(modifyInteraction);
         modifyInteraction = null;
     }
-    if (trackDrawInteraction) {
-        map.removeInteraction(trackDrawInteraction);
-        trackDrawInteraction = null;
-    }
-    if (trackDrawInteraction) {
-        map.removeInteraction(trackDrawInteraction);
-        trackDrawInteraction = null;
-    }
     if (trackAnimation) {
         cancelAnimationFrame(trackAnimation);
         trackAnimation = null;
@@ -1490,36 +1225,27 @@ function clearDraw() {
 }
 
 function clearFeatures() {
+    clearAnalysisLayers();
     drawSource.clear();
-    if (typeof bufferSource !== 'undefined') {
-        bufferSource.clear();
-    }
-    if (typeof searchResultSource !== 'undefined') {
-        searchResultSource.clear();
-    }
     trackSource.clear();
     trackMarkerSource.clear();
-    
+
     if (trackAnimation) {
         cancelAnimationFrame(trackAnimation);
         trackAnimation = null;
     }
-    
-    map.getLayers().forEach(layer => {
-        if (layer instanceof ol.layer.Vector) {
-            const source = layer.getSource();
-            if (source && source instanceof ol.source.Vector) {
-                if (source !== attractionsSource && source !== drawSource && source !== trackSource && source !== trackMarkerSource) {
-                    source.clear();
-                }
-            }
-        }
-    });
-    
+
+    routeSource1.clear();
+    routeSource2.clear();
+    originMarkerSource.clear();
+    destinationMarkerSource.clear();
+    window.clearAmapTrafficRoute?.();
+
     document.getElementById('featureInfo').innerHTML = t('infoPanel.clickFeature');
 }
 
 // ===== 单击两次确定矩形范围的框选查询 =====
+const spatialQueryRangeFeatures = new WeakSet();
 let boxSelectStartCoord = null;
 let boxSelectFeature = null;
 let boxSelectClickKey = null;
@@ -1582,6 +1308,7 @@ function startBoxSelect() {
                 })
             }));
 
+            spatialQueryRangeFeatures.add(boxSelectFeature);
             drawSource.addFeature(boxSelectFeature);
 
             return;
@@ -1662,72 +1389,6 @@ function startBoxSelect() {
     });
 }
 
-ol.interaction.DragCircle = class extends ol.interaction.Pointer {
-    constructor(options) {
-        super(options);
-        this.source = options.source;
-        this.set('active', true);
-    }
-    
-    handleDownEvent(evt) {
-        this.start = evt.coordinate;
-        return true;
-    }
-    
-    handleUpEvent(evt) {
-        if (this.start) {
-            const end = evt.coordinate;
-            const center = this.start;
-            const radius = Math.sqrt(
-                Math.pow(end[0] - center[0], 2) + 
-                Math.pow(end[1] - center[1], 2)
-            ) * 111320;
-            
-            const features = this.source.getFeatures();
-            const selected = features.filter(f => {
-                const geom = f.getGeometry();
-                if (geom.getType() === 'Point') {
-                    const coords = geom.getCoordinates();
-                    const dist = Math.sqrt(
-                        Math.pow(coords[0] - center[0], 2) + 
-                        Math.pow(coords[1] - center[1], 2)
-                    ) * 111320;
-                    return dist <= radius;
-                }
-                return false;
-            });
-            
-            displayFeatureInfo(selected);
-            this.start = null;
-        }
-        return false;
-    }
-};
-
-function displayFeatureInfo(features) {
-    const infoDiv = document.getElementById('featureInfo');
-    if (features.length === 0) {
-        infoDiv.innerHTML = '<p class="text-muted">' + t('infoPanel.noFeature') + '</p>';
-        return;
-    }
-    
-    let selectedText = t('attractions.selectedFeatures').replace('{count}', features.length);
-    let html = `<p class="mb-2">${selectedText}:</p>`;
-    features.forEach((f, i) => {
-        const props = f.getProperties();
-        const name = getTranslatedProperty(props, 'name') || t('infoPanel.unnamed');
-        const desc = getTranslatedProperty(props, 'description');
-        const category = getTranslatedProperty(props, 'category');
-        
-        html += `<div class="mb-2 p-2 bg-light rounded">
-            <strong>${i + 1}. ${name}</strong>
-            ${category ? `<br><small class="text-muted">${t('attractions.type')}: ${category}</small>` : ''}
-            ${desc ? `<br><small>${desc}</small>` : ''}
-        </div>`;
-    });
-    
-    infoDiv.innerHTML = html;
-}
 
 map.on('click', function(evt) {
     // 缓冲区、叠加分析、游客服务圈分析进行中或结果刚弹出时，
@@ -1744,6 +1405,7 @@ map.on('click', function(evt) {
     }
 
     const feature = map.forEachFeatureAtPixel(evt.pixel, f => f);
+    attractionDetailVersion++;
     currentSelectedFeature = feature;
     window.currentSelectedFeature = feature;
     if (feature) {
@@ -1776,12 +1438,9 @@ map.on('click', function(evt) {
             const attractionId = props.name;
             const attractionName = getTranslatedProperty(props, 'name');
             html += `<div style="display: flex; justify-content: space-between; align-items: center;">
-                <h4 style="margin: 0;">${attractionName}</h4>
-                <button id="favoriteBtn" class="btn btn-sm" style="padding: 4px 12px; font-size: 0.8rem;" onclick="toggleFavorite('${attractionId.replace(/'/g, "\\'")}')">
-                    ⭐ ${t('attractions.favorite')}
-                </button>
+                <h4 style="margin: 0;">${escapeHtml(attractionName)}</h4>
+                ${renderFavoriteButton(attractionId)}
             </div>`;
-            checkFavoriteStatus(attractionId);
         }
         
         const displayProps = ['description', 'category', 'address', 'rating', 'history', 'poetry'];
@@ -1791,11 +1450,11 @@ map.on('click', function(evt) {
                 if (key === 'rating') {
                     html += `<p><span class="label">${t('attractions.rating')}:</span> ${'★'.repeat(translatedValue)}</p>`;
                 } else if (key === 'poetry') {
-                    html += `<div class="poetry-section"><p><span class="label">📜 ${t('attractions.relatedPoetry')}:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${translatedValue}</pre></div>`;
+                    html += `<div class="poetry-section"><p><span class="label">📜 ${t('attractions.relatedPoetry')}:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${escapeHtml(translatedValue)}</pre></div>`;
                 } else if (key === 'history') {
-                    html += `<p><span class="label">📖 ${t('attractions.history')}:</span></p><p style="text-indent: 2em; line-height: 1.7;">${translatedValue}</p>`;
+                    html += `<p><span class="label">📖 ${t('attractions.history')}:</span></p><p style="text-indent: 2em; line-height: 1.7;">${escapeHtml(translatedValue)}</p>`;
                 } else {
-                    html += `<p><span class="label">${getLabel(key)}:</span> ${translatedValue}</p>`;
+                    html += `<p><span class="label">${getLabel(key)}:</span> ${escapeHtml(translatedValue)}</p>`;
                 }
             }
         });
@@ -1827,8 +1486,6 @@ function getLabel(key) {
     return labelMap[key] || key;
 }
 
-let trackDrawInteraction = null;
-let currentTrackPoints = [];
 
 function startTrackDraw() {
     // 再次点击“模拟轨迹”时，先清除上一次地图上留下的轨迹
@@ -1845,15 +1502,10 @@ function startTrackDraw() {
         trackMarkerSource.clear();
     }
 
-    currentTrackPoints = [];
 
     // 防止路线规划的路况图层残留
     if (typeof window.clearAmapTrafficRoute === 'function') {
         window.clearAmapTrafficRoute();
-    }
-    if (trackDrawInteraction) {
-        map.removeInteraction(trackDrawInteraction);
-        trackDrawInteraction = null;
     }
     if (trackAnimation) {
         cancelAnimationFrame(trackAnimation);
@@ -1929,236 +1581,28 @@ function updateTrackSelectedInfo() {
     
     const selectedWaypoints = Array.from(waypointsSelect.selectedOptions).map(opt => opt.text);
     
-    let info = '';
-    if (originName) info += `起点: ${originName}<br>`;
-    if (selectedWaypoints.length > 0) info += `途经点: ${selectedWaypoints.join(' → ')}<br>`;
-    if (destName) info += `终点: ${destName}`;
-    
-    if (info) {
-        infoDiv.innerHTML = info;
-        infoDiv.style.display = 'block';
-    } else {
-        infoDiv.style.display = 'none';
-    }
+    infoDiv.replaceChildren();
+    if (originName) infoDiv.append('起点: ' + originName, document.createElement('br'));
+    if (selectedWaypoints.length) infoDiv.append('途经点: ' + selectedWaypoints.join(' → '), document.createElement('br'));
+    if (destName) infoDiv.append('终点: ' + destName);
+    infoDiv.style.display = originName || selectedWaypoints.length || destName ? 'block' : 'none';
 }
 
-function confirmTrackSelection() {
-    currentTrackPoints = [];
-
-    if (typeof trackSource !== 'undefined' && trackSource) {
-        trackSource.clear();
-    }
-
-    if (typeof trackMarkerSource !== 'undefined' && trackMarkerSource) {
-        trackMarkerSource.clear();
-    }
-
-    // 关键：模拟轨迹不要显示路线规划的彩色路况层和路口步骤
-    if (typeof window.clearAmapTrafficRoute === 'function') {
-        window.clearAmapTrafficRoute();
-    }
-
-    const originSelect = document.getElementById('trackOrigin');
-    const waypointsSelect = document.getElementById('trackWaypoints');
-    const destinationSelect = document.getElementById('trackDestination');
-
-    const originValue = originSelect.value;
-    const destValue = destinationSelect.value;
-
-    if (!originValue) {
-        alert('请选择起点！');
-        return;
-    }
-
-    if (!destValue) {
-        alert('请选择终点！');
-        return;
-    }
-
-    const originCoords = JSON.parse(originValue);
-    const destCoords = JSON.parse(destValue);
-
-    const waypointValues = Array.from(waypointsSelect.selectedOptions)
-        .map(function(opt) {
-            return JSON.parse(opt.value);
-        });
-
-    const allPoints = [originCoords].concat(waypointValues).concat([destCoords]);
-
-    if (allPoints.length < 2) {
-        alert('轨迹点不足，至少需要起点和终点。');
-        return;
-    }
-
-    // 生成模拟轨迹点：不调用 /api/route，不触发路线规划
-    function createSimulatedTrackPoints(points) {
-        const result = [];
-
-        for (let i = 0; i < points.length - 1; i++) {
-            const start = points[i];
-            const end = points[i + 1];
-
-            const dx = end[0] - start[0];
-            const dy = end[1] - start[1];
-
-            const distance = Math.sqrt(dx * dx + dy * dy);
-            const stepCount = Math.max(25, Math.min(100, Math.ceil(distance * 80)));
-
-            for (let j = 0; j <= stepCount; j++) {
-                if (i > 0 && j === 0) {
-                    continue;
-                }
-
-                const t = j / stepCount;
-
-                const lon = start[0] + dx * t;
-                const lat = start[1] + dy * t;
-
-                result.push([
-                    Number(lon.toFixed(6)),
-                    Number(lat.toFixed(6))
-                ]);
-            }
-        }
-
-        return result;
-    }
-
-    const routeCoords = createSimulatedTrackPoints(allPoints);
-
-    if (routeCoords.length < 2) {
-        alert('模拟轨迹生成失败。');
-        return;
-    }
-
-    currentTrackPoints = routeCoords;
-
-    // 画轨迹线
-    const lineFeature = new ol.Feature({
-        geometry: new ol.geom.LineString(routeCoords)
-    });
-
-    lineFeature.setProperties({
-        type: 'simulated_track',
-        name: '模拟轨迹'
-    });
-
-    lineFeature.setStyle(new ol.style.Style({
-        stroke: new ol.style.Stroke({
-            color: '#e91e63',
-            width: 4,
-            lineDash: [10, 6]
-        })
-    }));
-
-    trackSource.addFeature(lineFeature);
-
-    // 起点
-    const originMarker = new ol.Feature({
-        geometry: new ol.geom.Point(originCoords)
-    });
-
-    originMarker.setStyle(new ol.style.Style({
-        image: new ol.style.Icon({
-            src: 'data:image/svg+xml;utf8,' + encodeURIComponent(
-                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#4CAF50" width="32" height="32"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/></svg>'
-            ),
-            anchor: [0.5, 1]
-        })
-    }));
-
-    trackMarkerSource.addFeature(originMarker);
-
-    // 途经点
-    waypointValues.forEach(function(wp, index) {
-        const wpMarker = new ol.Feature({
-            geometry: new ol.geom.Point(wp)
-        });
-
-        wpMarker.setStyle(new ol.style.Style({
-            image: new ol.style.Icon({
-                src: 'data:image/svg+xml;utf8,' + encodeURIComponent(
-                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#FF9800" width="28" height="28"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/></svg>'
-                ),
-                anchor: [0.5, 1]
-            }),
-            text: new ol.style.Text({
-                text: String(index + 1),
-                font: 'bold 12px Arial',
-                fill: new ol.style.Fill({
-                    color: '#ffffff'
-                }),
-                stroke: new ol.style.Stroke({
-                    color: '#FF9800',
-                    width: 3
-                }),
-                offsetY: -20
-            })
-        }));
-
-        trackMarkerSource.addFeature(wpMarker);
-    });
-
-    // 终点
-    const destMarker = new ol.Feature({
-        geometry: new ol.geom.Point(destCoords)
-    });
-
-    destMarker.setStyle(new ol.style.Style({
-        image: new ol.style.Icon({
-            src: 'data:image/svg+xml;utf8,' + encodeURIComponent(
-                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#F44336" width="32" height="32"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/></svg>'
-            ),
-            anchor: [0.5, 1]
-        })
-    }));
-
-    trackMarkerSource.addFeature(destMarker);
-
-    const extent = trackSource.getExtent();
-
-    if (!ol.extent.isEmpty(extent)) {
-        map.getView().fit(extent, {
-            padding: [80, 420, 80, 80],
-            duration: 500,
-            maxZoom: 10
-        });
-    }
-
-    const trackModalEl = document.getElementById('trackModal');
-    const trackModal = bootstrap.Modal.getInstance(trackModalEl);
-
-    if (trackModal) {
-        trackModal.hide();
-    }
-
-    const originName = originSelect.options[originSelect.selectedIndex]?.text || '起点';
-    const destName = destinationSelect.options[destinationSelect.selectedIndex]?.text || '终点';
-
-    const autoTrackName = originName + ' → ' + destName;
-
-    savedTracks.push({
-    name: autoTrackName,
-    points: routeCoords
-});
-
-alert('模拟轨迹已绘制完成。如需播放，请点击“播放轨迹”或“轨迹回放”。');
-}
 function playTrack() {
     if (savedTracks.length === 0) {
         alert('没有已保存的轨迹');
         return;
     }
-    
+
     selectedTrackIndex = null;
     document.getElementById('trackActionButtons').style.display = 'none';
-    
+
     let html = '<div class="list-group">';
     savedTracks.forEach((t, i) => {
-        html += `<button type="button" class="list-group-item list-group-item-action" onclick="selectTrack(${i})">${i + 1}. ${t.name}</button>`;
+        html += `<button type="button" class="list-group-item list-group-item-action" data-attraction-action="select-track" data-track-index="${i}">${i + 1}. ${escapeHtml(t.name)}</button>`;
     });
     html += '</div>';
-    
+
     document.getElementById('trackListContent').innerHTML = html;
     const trackListModal = new bootstrap.Modal(document.getElementById('trackListModal'));
     trackListModal.show();
@@ -2167,18 +1611,19 @@ function playTrack() {
 function selectTrack(index) {
     selectedTrackIndex = index;
     const track = savedTracks[index];
-    
+
     document.querySelectorAll('#trackListContent .list-group-item').forEach(btn => {
         btn.classList.remove('active');
     });
     document.querySelectorAll('#trackListContent .list-group-item')[index].classList.add('active');
-    
+
     document.getElementById('selectedTrackName').textContent = `已选择: ${track.name}`;
     document.getElementById('trackActionButtons').style.display = 'block';
 }
 
 function playSelectedTrack() {
-    if (selectedTrackIndex === null) {
+    const track = savedTracks[selectedTrackIndex];
+    if (!track) {
         alert('请先选择一个轨迹');
         return;
     }
@@ -2186,7 +1631,6 @@ function playSelectedTrack() {
     const trackListModal = bootstrap.Modal.getInstance(document.getElementById('trackListModal'));
     if (trackListModal) trackListModal.hide();
     
-    const track = savedTracks[selectedTrackIndex];
     playTrackAnimation(track.points);
 }
 
@@ -2210,150 +1654,13 @@ function deleteSelectedTrack() {
     }
 }
 
-function playTrackAnimation(points) {
-    if (!points || points.length < 2) {
-        alert('轨迹点不足');
-        return;
-    }
-    
-    if (trackAnimation) {
-        cancelAnimationFrame(trackAnimation);
-    }
-    
-    trackMarkerSource.clear();
-    
-    let currentIndex = 0;
-    let progress = 0;
-    const speed = 5;    
-    function animate() {
-        if (currentIndex >= points.length - 1) {
-            return;
-        }
-        
-        const startPoint = points[currentIndex];
-        const endPoint = points[currentIndex + 1];
-        
-        progress += speed;
-        
-        if (progress >= 1) {
-            progress = 0;
-            currentIndex++;
-            
-            if (currentIndex >= points.length - 1) {
-                return;
-            }
-        }
-        
-        const currentX = startPoint[0] + (endPoint[0] - startPoint[0]) * progress;
-        const currentY = startPoint[1] + (endPoint[1] - startPoint[1]) * progress;
-        
-        trackMarkerSource.clear();
-        
-        const markerFeature = new ol.Feature({
-            geometry: new ol.geom.Point([currentX, currentY])
-        });
-        trackMarkerSource.addFeature(markerFeature);
-        
-        trackAnimation = requestAnimationFrame(animate);
-    }
-    
-    const startMarker = new ol.Feature({
-        geometry: new ol.geom.Point(points[0])
-    });
-    trackMarkerSource.addFeature(startMarker);
-    
-    animate();
-}
 
 function stopTrackAnimation() {
-    if (trackAnimation) {
+    if (trackAnimation !== null) {
         cancelAnimationFrame(trackAnimation);
         trackAnimation = null;
     }
     trackMarkerSource.clear();
-}
-
-// 根据文件扩展名获取对应的数据格式
-function getGISFormatByFileName(fileName) {
-    const lowerName = fileName.toLowerCase();
-
-    if (lowerName.endsWith('.kml')) {
-        return {
-            type: 'kml',
-            format: new ol.format.KML({
-                extractStyles: false
-            })
-        };
-    }
-
-    if (lowerName.endsWith('.gpx')) {
-        return {
-            type: 'gpx',
-            format: new ol.format.GPX()
-        };
-    }
-
-    return {
-        type: 'geojson',
-        format: new ol.format.GeoJSON()
-    };
-}
-
-// 导入 GeoJSON / KML / GPX 数据
-function importGISData() {
-    const fileInput = document.getElementById('geojsonFile');
-    const file = fileInput.files[0];
-
-    if (!file) {
-        alert('请选择要导入的文件');
-        return;
-    }
-
-    const formatInfo = getGISFormatByFileName(file.name);
-    const reader = new FileReader();
-
-    reader.onload = function(e) {
-        try {
-            const text = e.target.result;
-            const projection = map.getView().getProjection();
-
-            const features = formatInfo.format.readFeatures(text, {
-                dataProjection: 'EPSG:4326',
-                featureProjection: projection
-            });
-
-            if (!features || features.length === 0) {
-                alert('文件已读取，但没有解析到有效要素。');
-                return;
-            }
-
-            drawSource.addFeatures(features);
-
-            const extent = drawSource.getExtent();
-
-            if (!ol.extent.isEmpty(extent)) {
-                map.getView().fit(extent, {
-                    padding: [80, 420, 80, 80],
-                    duration: 800,
-                    maxZoom: 12
-                });
-            }
-
-            alert('成功导入 ' + features.length + ' 个要素，文件类型：' + formatInfo.type.toUpperCase());
-
-            const modal = bootstrap.Modal.getInstance(document.getElementById('importModal'));
-            if (modal) {
-                modal.hide();
-            }
-
-            fileInput.value = '';
-        } catch (err) {
-            console.error(err);
-            alert('文件导入失败：' + err.message);
-        }
-    };
-
-    reader.readAsText(file);
 }
 
 // 根据文件扩展名判断导入格式
@@ -2417,6 +1724,7 @@ function importGISData() {
 
             // 导入的数据放到绘制图层中显示
             drawSource.addFeatures(features);
+            features.forEach(feature => aiImportedFeatures.add(feature));
 
             // 缩放到导入数据范围
             const extent = ol.extent.createEmpty();
@@ -2460,11 +1768,6 @@ function importGISData() {
     };
 
     reader.readAsText(file);
-}
-
-// 兼容旧按钮：如果页面里还有 importGeoJSON()，也能正常导入
-function importGeoJSON() {
-    importGISData();
 }
 
 // 导出前处理要素
@@ -2567,10 +1870,6 @@ function exportGISData(formatType) {
     }
 }
 
-// 兼容旧按钮：如果页面里还有 exportGeoJSON()，也不会报错
-function exportGeoJSON() {
-    exportGISData('geojson');
-}
 function showMapTools() {
     const navLinks = document.querySelectorAll('.navbar-nav .nav-link');
     navLinks.forEach(link => {
@@ -2611,9 +1910,9 @@ function showAttractions() {
             
             data.features.forEach(f => {
                 const props = f.properties;
-                html += `<div class="attraction-item" onclick="focusAttraction([${f.geometry.coordinates}])">
-                    <h6>${getTranslatedProperty(props, 'name')}</h6>
-                    <p>${getTranslatedProperty(props, 'description')}</p>
+                html += `<div class="attraction-item" data-attraction-action="focus" data-coordinates="${escapeHtml(JSON.stringify(f.geometry.coordinates ?? null))}">
+                    <h6>${escapeHtml(getTranslatedProperty(props, 'name'))}</h6>
+                    <p>${escapeHtml(getTranslatedProperty(props, 'description'))}</p>
                 </div>`;
             });
             
@@ -2644,6 +1943,9 @@ function focusAttraction(coords) {
     });
     
     if (feature) {
+        attractionDetailVersion++;
+        currentSelectedFeature = feature;
+        window.currentSelectedFeature = feature;
         const props = feature.getProperties();
         
         currentAttractionData = {
@@ -2661,12 +1963,9 @@ function focusAttraction(coords) {
         
         const attractionId = props.name;
         html += `<div style="display: flex; justify-content: space-between; align-items: center;">
-            <h4 style="margin: 0;">${getTranslatedProperty(props, 'name')}</h4>
-            <button id="favoriteBtn" class="btn btn-sm" style="padding: 4px 12px; font-size: 0.8rem;" onclick="toggleFavorite('${attractionId.replace(/'/g, "\\'")}')">
-                ⭐ ${t('attractions.favorite')}
-            </button>
+            <h4 style="margin: 0;">${escapeHtml(getTranslatedProperty(props, 'name'))}</h4>
+            ${renderFavoriteButton(attractionId)}
         </div>`;
-        checkFavoriteStatus(attractionId);
         
         const displayProps = ['description', 'category', 'address', 'rating', 'history', 'poetry'];
         displayProps.forEach(key => {
@@ -2675,11 +1974,11 @@ function focusAttraction(coords) {
                 if (key === 'rating') {
                     html += `<p><span class="label">${t('attractions.rating')}:</span> ${'★'.repeat(translatedValue)}</p>`;
                 } else if (key === 'poetry') {
-                    html += `<div class="poetry-section"><p><span class="label">📜 ${t('attractions.relatedPoetry')}:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${translatedValue}</pre></div>`;
+                    html += `<div class="poetry-section"><p><span class="label">📜 ${t('attractions.relatedPoetry')}:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${escapeHtml(translatedValue)}</pre></div>`;
                 } else if (key === 'history') {
-                    html += `<p><span class="label">📖 ${t('attractions.history')}:</span></p><p style="text-indent: 2em; line-height: 1.7;">${translatedValue}</p>`;
+                    html += `<p><span class="label">📖 ${t('attractions.history')}:</span></p><p style="text-indent: 2em; line-height: 1.7;">${escapeHtml(translatedValue)}</p>`;
                 } else {
-                    html += `<p><span class="label">${getLabel(key)}:</span> ${translatedValue}</p>`;
+                    html += `<p><span class="label">${getLabel(key)}:</span> ${escapeHtml(translatedValue)}</p>`;
                 }
             }
         });
@@ -2706,9 +2005,12 @@ function queryAttraction(id) {
     }
     
     const features = attractionsSource.getFeatures();
-    const feature = features.find(f => f.get('id') === id);
+    const feature = features.find(f => f.get('id') != null && String(f.get('id')) === String(id));
     
     if (feature) {
+        attractionDetailVersion++;
+        currentSelectedFeature = feature;
+        window.currentSelectedFeature = feature;
         const geom = feature.getGeometry();
         const coords = geom.getCoordinates();
         
@@ -2735,13 +2037,9 @@ function queryAttraction(id) {
         
         const attractionId = props.name;
         html += `<div style="display: flex; justify-content: space-between; align-items: center;">
-            <h4 style="margin: 0;">${props.name}</h4>
-            <button id="favoriteBtn" class="btn btn-sm" style="padding: 4px 12px; font-size: 0.8rem;" onclick="toggleFavorite('${attractionId.replace(/'/g, "\\'")}')">
-                ⭐ 收藏
-            </button>
+            <h4 style="margin: 0;">${escapeHtml(props.name)}</h4>
+            ${renderFavoriteButton(attractionId)}
         </div>`;
-        checkFavoriteStatus(attractionId);
-        updateFavoriteButton(attractionId);
         
         const displayProps = ['description', 'category', 'address', 'rating', 'history', 'poetry'];
         displayProps.forEach(key => {
@@ -2749,11 +2047,11 @@ function queryAttraction(id) {
                 if (key === 'rating') {
                     html += `<p><span class="label">评分:</span> ${'★'.repeat(props[key])}</p>`;
                 } else if (key === 'poetry') {
-                    html += `<div class="poetry-section"><p><span class="label">📜 相关诗词:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${props[key]}</pre></div>`;
+                    html += `<div class="poetry-section"><p><span class="label">📜 相关诗词:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${escapeHtml(props[key])}</pre></div>`;
                 } else if (key === 'history') {
-                    html += `<p><span class="label">📖 历史沿革:</span></p><p style="text-indent: 2em; line-height: 1.7;">${props[key]}</p>`;
+                    html += `<p><span class="label">📖 历史沿革:</span></p><p style="text-indent: 2em; line-height: 1.7;">${escapeHtml(props[key])}</p>`;
                 } else {
-                    html += `<p><span class="label">${getLabel(key)}:</span> ${props[key]}</p>`;
+                    html += `<p><span class="label">${getLabel(key)}:</span> ${escapeHtml(props[key])}</p>`;
                 }
             }
         });
@@ -2769,13 +2067,6 @@ document.getElementById('featureInfo').style.display = 'block';
     }
 }
 
-const popup = new ol.Overlay({
-    element: document.createElement('div'),
-    positioning: 'bottom-auto',
-    offset: [0, -10]
-});
-popup.getElement().className = 'ol-popup';
-map.addOverlay(popup);
 
 map.on('pointermove', function(evt) {
     const feature = map.forEachFeatureAtPixel(evt.pixel, f => f);
@@ -2798,11 +2089,12 @@ function queryAirQuality(lon, lat, name) {
         .then(data => {
             if (data.error) {
                 const tError = typeof t === 'function' ? t('weather.queryFailed') : '查询失败，请稍后重试';
-                resultDiv.innerHTML = `<div class="alert alert-danger">${data.error || tError}</div>`;
+                resultDiv.innerHTML = `<div class="alert alert-danger">${escapeHtml(data.error || tError)}</div>`;
                 return;
             }
             
-            const aqiColor = data.color;
+            const aqiColor = displayHexColor(data.color);
+            const crowdColor = displayHexColor(data.crowdColor);
             const aqiTextColor = data.aqi > 100 ? '#fff' : '#333';
             const tAirQuality = typeof t === 'function' ? t('weather.airQuality') : '空气质量';
             const tCrowd = typeof t === 'function' ? t('weather.crowd') : '人流量';
@@ -2830,14 +2122,6 @@ function queryAirQuality(lon, lat, name) {
             
             function translateAdvice(level) {
                 if (typeof t !== 'function') return level;
-                const adviceMap = {
-                    '优': t('weather.adviceExcellent'),
-                    '良': t('weather.adviceGood'),
-                    '轻度污染': t('weather.adviceModerate'),
-                    '中度污染': t('weather.adviceUnhealthful'),
-                    '重度污染': t('weather.adviceVeryUnhealthy'),
-                    '严重污染': t('weather.adviceHazardous')
-                };
                 // Try to match based on keywords
                 if (typeof level === 'string') {
                     if (level.includes('优') || level.includes('良好')) return t('weather.adviceExcellent');
@@ -2892,51 +2176,51 @@ function queryAirQuality(lon, lat, name) {
                 <div class="air-quality-result">
                     <div class="aqi-header" style="background: ${aqiColor}; color: ${aqiTextColor};">
                         <div>
-                            <div>${name} ${tAirQuality}</div>
-                            <div>AQI ${data.aqi}</div>
+                            <div>${escapeHtml(name)} ${tAirQuality}</div>
+                            <div>AQI ${escapeHtml(data.aqi)}</div>
                         </div>
                         <div>
-                            <div>${translatedLevel}</div>
-                            <div>${translatedPollutants.join(', ')}</div>
+                            <div>${escapeHtml(translatedLevel)}</div>
+                            <div>${escapeHtml(translatedPollutants.join(', '))}</div>
                         </div>
                     </div>
                     <div class="aqi-advice" style="border-left-color: ${aqiColor};">
-                        💡 ${translatedAdvice}
+                        💡 ${escapeHtml(translatedAdvice)}
                     </div>
-                    <div class="crowd-section" style="border-color: ${data.crowdColor};">
+                    <div class="crowd-section" style="border-color: ${crowdColor};">
                         <div>
                             <div>${tCrowd}</div>
-                            <div style="color: ${data.crowdColor};">${data.crowdLevel}%</div>
+                            <div style="color: ${crowdColor};">${escapeHtml(data.crowdLevel)}%</div>
                         </div>
                         <div>
-                            <div style="color: ${data.crowdColor};">${translatedCrowdStatus}</div>
-                            <div>${translatedCrowdAdvice}</div>
+                            <div style="color: ${crowdColor};">${escapeHtml(translatedCrowdStatus)}</div>
+                            <div>${escapeHtml(translatedCrowdAdvice)}</div>
                         </div>
                     </div>
                     <div class="aqi-details">
                         <div class="pollutant-item">
                             <div>${tPm25}</div>
-                            <div class="${data.pm25 > 75 ? 'bad' : 'good'}">${data.pm25} μg/m³</div>
+                            <div class="${data.pm25 > 75 ? 'bad' : 'good'}">${escapeHtml(data.pm25)} μg/m³</div>
                         </div>
                         <div class="pollutant-item">
                             <div>${tPm10}</div>
-                            <div class="${data.pm10 > 150 ? 'bad' : 'good'}">${data.pm10} μg/m³</div>
+                            <div class="${data.pm10 > 150 ? 'bad' : 'good'}">${escapeHtml(data.pm10)} μg/m³</div>
                         </div>
                         <div class="pollutant-item">
                             <div>${tSo2}</div>
-                            <div class="${data.so2 > 60 ? 'bad' : 'good'}">${data.so2} μg/m³</div>
+                            <div class="${data.so2 > 60 ? 'bad' : 'good'}">${escapeHtml(data.so2)} μg/m³</div>
                         </div>
                         <div class="pollutant-item">
                             <div>${tNo2}</div>
-                            <div class="${data.no2 > 80 ? 'bad' : 'good'}">${data.no2} μg/m³</div>
+                            <div class="${data.no2 > 80 ? 'bad' : 'good'}">${escapeHtml(data.no2)} μg/m³</div>
                         </div>
                         <div class="pollutant-item">
                             <div>${tCo}</div>
-                            <div class="${data.co > 4 ? 'bad' : 'good'}">${data.co} mg/m³</div>
+                            <div class="${data.co > 4 ? 'bad' : 'good'}">${escapeHtml(data.co)} mg/m³</div>
                         </div>
                         <div class="pollutant-item">
                             <div>${tO3}</div>
-                            <div class="${data.o3 > 180 ? 'bad' : 'good'}">${data.o3} μg/m³</div>
+                            <div class="${data.o3 > 180 ? 'bad' : 'good'}">${escapeHtml(data.o3)} μg/m³</div>
                         </div>
                     </div>
                     <div style="font-size: 0.65rem; color: #666; text-align: right; margin-top: 6px;">
@@ -3006,7 +2290,7 @@ let destinationMarkerLayer = new ol.layer.Vector({
 });
 map.addLayer(destinationMarkerLayer);
 
-let originCoords = null;
+let routeRenderVersion = 0;
 
 function loadReviews(name, coords) {
     const reviewsContainer = document.getElementById('featureInfo');
@@ -3032,14 +2316,12 @@ function loadReviews(name, coords) {
         .then(data => {
             const reviews = data.reviews || [];
             const avgRating = data.avgRating || '0';
-            const total = data.total || 0;
-            const source = data.source || t('basemap.gaode');
             
             let reviewsHtml = `<div class="reviews-section">
                 <div class="reviews-header">
                     <h5>💬 ${t('attractions.reviews')}</h5>
                     <div class="reviews-rating">
-                        <span class="score">${avgRating}</span>
+                        <span class="score">${escapeHtml(avgRating)}</span>
                         <span class="stars">${'★'.repeat(Math.round(parseFloat(avgRating)))}</span>
                     </div>
                 </div>`;
@@ -3049,11 +2331,11 @@ function loadReviews(name, coords) {
                     reviewsHtml += `
                         <div class="review-item">
                             <div class="review-header">
-                                <span class="review-user">${review.user}</span>
-                                <span class="review-date">${review.date}</span>
+                                <span class="review-user">${escapeHtml(review.user)}</span>
+                                <span class="review-date">${escapeHtml(review.date)}</span>
                             </div>
                             <div class="review-rating">${'★'.repeat(review.rating)}</div>
-                            <div class="review-content">${review.content}</div>
+                            <div class="review-content">${escapeHtml(review.content)}</div>
                         </div>
                     `;
                 });
@@ -3084,73 +2366,49 @@ function loadReviews(name, coords) {
         });
 }
 
-function populateAttractionsForRoute() {
-    const destinationSelect = document.getElementById('routeDestination');
-    const originSelect = document.getElementById('routeOriginSelect');
-    fetch('data/attractions.geojson')
-        .then(res => res.json())
-        .then(data => {
-            const destDefault = typeof t === 'function' ? t('route.selectDestination') : '-- 请选择目的地景点 --';
-            const originDefault = typeof t === 'function' ? t('route.selectAttraction') : '选择景点';
-            destinationSelect.innerHTML = `<option value="">${destDefault}</option>`;
-            originSelect.innerHTML = `<option value="">${originDefault}</option>`;
-            data.features.forEach(f => {
-                const props = f.properties;
-                const coords = JSON.stringify(f.geometry.coordinates);
-                const name = getGeoJSONFeatureName(props);
-                
-                const destOption = document.createElement('option');
-                destOption.value = coords;
-                destOption.textContent = name;
-                destinationSelect.appendChild(destOption);
-                
-                const originOption = document.createElement('option');
-                originOption.value = coords;
-                originOption.textContent = name;
-                originSelect.appendChild(originOption);
-            });
-        })
-        .catch(err => console.error('加载景点列表失败:', err));
-}
-
 populateAttractionsForRoute();
 
-document.getElementById('routeOriginSelect').addEventListener('change', function(e) {
-    const coordsStr = e.target.value;
-    if (coordsStr) {
-        const coords = JSON.parse(coordsStr);
-        originCoords = coords;
-        
-        const markerFeature = new ol.Feature({
-            geometry: new ol.geom.Point(coords)
-        });
+const routeOriginInput = document.getElementById('routeOrigin');
+const routeOriginSelect = document.getElementById('routeOriginSelect');
+
+function getSelectedRouteOrigin() {
+    const option = routeOriginSelect.selectedOptions[0];
+    if (!option?.value) return null;
+
+    const { name, lon, lat } = option.dataset;
+    if (!name || !lon || !lat) return null;
+
+    const coords = [Number(lon), Number(lat)];
+    return coords.every(Number.isFinite) ? { name: name.trim(), coords } : null;
+}
+
+routeOriginInput.addEventListener('input', function () {
+    if (getSelectedRouteOrigin()?.name !== routeOriginInput.value.trim()) {
+        routeOriginSelect.value = '';
         originMarkerSource.clear();
-        originMarkerSource.addFeature(markerFeature);
-        
-        map.getView().animate({
-            center: coords,
-            zoom: 15,
-            duration: 500
-        });
-        
-        const features = attractionsSource.getFeatures();
-        const feature = features.find(f => {
-            const g = f.getGeometry();
-            return g.getCoordinates()[0] === coords[0] && g.getCoordinates()[1] === coords[1];
-        });
-        
-        if (feature) {
-            document.getElementById('routeOrigin').value = feature.getProperties().name;
-        }
-    } else {
-        originMarkerSource.clear();
-        originCoords = null;
-        document.getElementById('routeOrigin').value = '';
     }
+    clearRouteResult();
+});
+
+routeOriginSelect.addEventListener('change', function () {
+    const origin = getSelectedRouteOrigin();
+    clearRouteResult();
+    originMarkerSource.clear();
+    routeOriginInput.value = origin?.name || '';
+    if (!origin) return;
+
+    originMarkerSource.addFeature(new ol.Feature({
+        geometry: new ol.geom.Point(origin.coords)
+    }));
+    map.getView().animate({
+        center: origin.coords,
+        zoom: 15,
+        duration: 500
+    });
 });
 
 function planRoute() {
-    const originInput = document.getElementById('routeOrigin').value.trim();
+    const originInput = routeOriginInput.value.trim();
     const destinationSelect = document.getElementById('routeDestination');
     const destination = destinationSelect.value;
     const strategy = document.getElementById('routeStrategy').value;
@@ -3166,36 +2424,41 @@ function planRoute() {
         return;
     }
     
-    const destCoords = JSON.parse(destination);
-    
-    resultDiv.innerHTML = '<div class="text-center"><span class="spinner-border spinner-border-sm"></span> 正在规划路线...</div>';
-    
-    let originStr;
-    if (originCoords) {
-        originStr = `${originCoords[0]},${originCoords[1]}`;
+    // 旧下拉刷新器按名称设置选项值，两个刷新入口都在选项上保存坐标。
+    const { lon, lat } = destinationSelect.selectedOptions[0]?.dataset || {};
+    let destCoords;
+    if (lon && lat) {
+        destCoords = [Number(lon), Number(lat)];
     } else {
-        originStr = encodeURIComponent(originInput);
+        try {
+            destCoords = JSON.parse(destination);
+        } catch {
+            destCoords = null;
+        }
     }
-    
+    if (!Array.isArray(destCoords) || destCoords.length !== 2 || !destCoords.every(Number.isFinite)) {
+        alert('无法读取终点景点坐标，请重新选择终点。');
+        return;
+    }
+    const selectedOrigin = getSelectedRouteOrigin();
+    const originStr = selectedOrigin?.name === originInput
+        ? selectedOrigin.coords.join(',')
+        : encodeURIComponent(originInput);
     const destStr = `${destCoords[0]},${destCoords[1]}`;
-    
-    fetch(`/api/route?origin=${originStr}&destination=${destStr}&strategy=${strategy}&traffic=1`)
+
+    clearRouteResult();
+    resultDiv.innerHTML = '<div class="text-center"><span class="spinner-border spinner-border-sm"></span> 正在规划路线...</div>';
+
+    const routeRequest = fetch(`/api/route?origin=${originStr}&destination=${destStr}&strategy=${strategy}&traffic=1`);
+    // 路线请求包装会在发起请求时同步分配绘制版本。
+    const version = routeRenderVersion;
+    routeRequest
         .then(res => res.json())
         .then(data => {
-            console.log('=== Route API Response ===');
-            console.log('Status:', data.status);
-            console.log('Has route:', !!data.route);
-            console.log('Paths count:', data.route?.paths?.length || 0);
-            
-            if (data.route?.paths?.[0]?.steps) {
-                const firstStep = data.route.paths[0].steps[0];
-                console.log('First step keys:', Object.keys(firstStep));
-                console.log('traffic_status:', firstStep.traffic_status);
-                console.log('status:', firstStep.status);
-            }
-            
+            if (version !== routeRenderVersion) return;
             if (data.status !== '1' || !data.route || !data.route.paths || data.route.paths.length === 0) {
-                resultDiv.innerHTML = '<div class="alert alert-warning">未找到路线，请尝试其他策略或起点</div>';
+                resultDiv.innerHTML = '<div class="alert alert-warning"></div>';
+                resultDiv.firstElementChild.textContent = data.info || '未找到路线，请尝试其他策略或起点';
                 return;
             }
             
@@ -3203,17 +2466,13 @@ function planRoute() {
             const optimalRoute = paths[0];
             const alternativeRoute = paths[1];
             
-            routeSource1.clear();
-            routeSource2.clear();
-            destinationMarkerSource.clear();
-            
             const destFeature = new ol.Feature({
                 geometry: new ol.geom.Point(destCoords)
             });
             destinationMarkerSource.addFeature(destFeature);
             
             if (optimalRoute && optimalRoute.steps) {
-                optimalRoute.steps.forEach((step, index) => {
+                optimalRoute.steps.forEach(step => {
                     const polyline = step.polyline;
                     const points = polyline.split(';');
                     const stepCoords = [];
@@ -3281,7 +2540,6 @@ function planRoute() {
                             });
                             
                             const trafficIcon = getTrafficIcon(trafficStatus);
-                            const trafficLabel = getTrafficLabel(trafficStatus);
                             
                             markerFeature.setStyle(new ol.style.Style({
                                 image: new ol.style.Icon({
@@ -3380,27 +2638,32 @@ function planRoute() {
             map.getView().fit(extent, { padding: [50, 50, 50, 50], duration: 500 });
         })
         .catch(err => {
+            if (version !== routeRenderVersion) return;
             console.error('路线规划失败:', err);
             resultDiv.innerHTML = '<div class="alert alert-danger">路线规划失败，请检查网络连接</div>';
         });
 }
 
-function clearRoutes() {
+function clearRouteResult() {
     routeSource1.clear();
     routeSource2.clear();
-    originMarkerSource.clear();
+    window.clearAmapTrafficRoute?.();
     destinationMarkerSource.clear();
-    originCoords = null;
-    document.getElementById('routeOrigin').value = '';
-    document.getElementById('routeDestination').value = '';
     document.getElementById('routeResult').innerHTML = '';
+}
+
+function clearRoutes() {
+    clearRouteResult();
+    originMarkerSource.clear();
+    routeOriginInput.value = '';
+    routeOriginSelect.value = '';
+    document.getElementById('routeDestination').value = '';
 }
 
 let currentAttractionData = null;
 
 let currentLocationCoords = null;
 let refreshTimer = null;
-const REFRESH_INTERVAL = 30000;
 
 function startRealTimeUpdate(lon, lat, name) {
     stopRealTimeUpdate();
@@ -3413,37 +2676,6 @@ function stopRealTimeUpdate() {
         refreshTimer = null;
     }
     currentLocationCoords = null;
-}
-
-function checkFavoriteStatus(attractionId) {
-    fetch(`/api/favorites/check?attraction_id=${encodeURIComponent(attractionId)}`)
-        .then(res => res.json())
-        .then(data => {
-            const btn = document.getElementById('favoriteBtn');
-            if (btn) {
-                if (data.isFavorite) {
-                    btn.innerHTML = `⭐ ${t('favorites.favorited')}`;
-                    btn.className = 'btn btn-sm btn-warning';
-                } else {
-                    btn.innerHTML = `⭐ ${t('attractions.favorite')}`;
-                    btn.className = 'btn btn-sm btn-outline-warning';
-                }
-            }
-        })
-        .catch(err => console.error('检查收藏状态失败:', err));
-}
-
-function toggleFavorite(attractionId) {
-    fetch(`/api/favorites/check?attraction_id=${encodeURIComponent(attractionId)}`)
-        .then(res => res.json())
-        .then(data => {
-            if (data.isFavorite) {
-                removeFavorite(attractionId);
-            } else {
-                addFavorite(attractionId);
-            }
-        })
-        .catch(err => console.error('切换收藏状态失败:', err));
 }
 
 function addFavorite(attractionId) {
@@ -3472,11 +2704,7 @@ function addFavorite(attractionId) {
     .then(result => {
         if (result.success) {
             alert('收藏成功！');
-            const btn = document.getElementById('favoriteBtn');
-            if (btn) {
-                btn.innerHTML = '⭐ 已收藏';
-                btn.className = 'btn btn-sm btn-warning';
-            }
+            updateFavoriteButton();
         } else {
             alert('收藏失败: ' + result.error);
         }
@@ -3484,34 +2712,6 @@ function addFavorite(attractionId) {
     .catch(err => {
         console.error('添加收藏失败:', err);
         alert('收藏失败，请稍后重试');
-    });
-}
-
-function removeFavorite(attractionId) {
-    if (!confirm('确定要取消收藏吗？')) {
-        return;
-    }
-    
-    fetch(`/api/favorites?attraction_id=${encodeURIComponent(attractionId)}`, {
-        method: 'DELETE'
-    })
-    .then(res => res.json())
-    .then(result => {
-        if (result.success) {
-            alert('已取消收藏');
-            const btn = document.getElementById('favoriteBtn');
-            if (btn) {
-                btn.innerHTML = '⭐ 收藏';
-                btn.className = 'btn btn-sm btn-outline-warning';
-            }
-            loadFavorites();
-        } else {
-            alert('取消收藏失败: ' + result.error);
-        }
-    })
-    .catch(err => {
-        console.error('取消收藏失败:', err);
-        alert('取消收藏失败，请稍后重试');
     });
 }
 
@@ -3573,11 +2773,11 @@ function loadFavorites() {
                 
                 html += `
                     <div class="favorite-item">
-                        <button class="remove-favorite" onclick="event.stopPropagation(); removeFavoriteFromPanel('${fav.attraction_id.replace(/'/g, "\\'")}')" title="${t('favorites.remove')}">✕</button>
-                        <h6>${name}</h6>
-                        ${description ? `<p>${description.substring(0, 50)}${description.length > 50 ? '...' : ''}</p>` : ''}
+                        <button class="remove-favorite" data-attraction-action="remove-server-favorite" data-attraction-id="${escapeHtml(fav.attraction_id)}" title="${t('favorites.remove')}">✕</button>
+                        <h6>${escapeHtml(name)}</h6>
+                        ${description ? `<p>${escapeHtml(description.substring(0, 50))}${description.length > 50 ? '...' : ''}</p>` : ''}
                         ${rating ? `<p><span class="label">${t('attractions.rating')}:</span> ${'★'.repeat(rating)}</p>` : ''}
-                        <span class="view-on-map" onclick="viewFavoriteOnMap('${fav.attraction_id.replace(/'/g, "\\'")}')">${t('favorites.viewOnMap')}</span>
+                        <span class="view-on-map" data-attraction-action="view-server-favorite" data-attraction-id="${escapeHtml(fav.attraction_id)}">${t('favorites.viewOnMap')}</span>
                     </div>
                 `;
             });
@@ -3598,11 +2798,7 @@ function removeFavoriteFromPanel(attractionId) {
     .then(result => {
         if (result.success) {
             loadFavorites();
-            const btn = document.getElementById('favoriteBtn');
-            if (btn && currentAttractionData && currentAttractionData.name === attractionId) {
-                btn.innerHTML = '⭐ 收藏';
-                btn.className = 'btn btn-sm btn-outline-warning';
-            }
+            updateFavoriteButton();
         }
     })
     .catch(err => console.error('取消收藏失败:', err));
@@ -3627,15 +2823,17 @@ function viewFavoriteOnMap(attractionId) {
 
 function updateAttractionsListContent(features) {
     const content = document.getElementById('attractionsContent');
+    if (!content) return;
+
     let html = '';
     features.forEach(f => {
         const props = typeof f.getProperties === 'function' ? f.getProperties() : f.properties;
         const name = getAttractionNameByProps(props);
         const desc = getAttractionDescByProps(props);
         const coords = typeof f.getGeometry === 'function' ? f.getGeometry().getCoordinates() : f.geometry.coordinates;
-        html += `<div class="attraction-item" onclick="focusAttraction([${coords}])">
-            <h6>${name}</h6>
-            <p>${desc}</p>
+        html += `<div class="attraction-item" data-attraction-action="focus" data-coordinates="${escapeHtml(JSON.stringify(coords ?? null))}">
+            <h6>${escapeHtml(name)}</h6>
+            <p>${escapeHtml(desc)}</p>
         </div>`;
     });
     content.innerHTML = html;
@@ -3685,7 +2883,7 @@ function refreshAttractionsDropdown() {
             const props = feature.getProperties();
             const name = getAttractionNameByProps(props);
             const li = document.createElement('li');
-            li.innerHTML = `<a class="dropdown-item" href="#" onclick="queryAttraction(${props.id})">${name}</a>`;
+            li.innerHTML = `<a class="dropdown-item" href="#" data-attraction-action="query" data-attraction-id="${escapeHtml(props.id)}">${escapeHtml(name)}</a>`;
             menu.appendChild(li);
         });
     }
@@ -3706,8 +2904,9 @@ function refreshAttractionsLayer() {
         attractionsSource.clear();
         attractionsSource.addFeatures(features);
         
-        if (selectedProps) {
-            currentSelectedFeature = features.find(f => f.get('id') === selectedProps.id);
+        if (selectedProps && !features.includes(currentSelectedFeature)) {
+            const id = selectedProps.id ?? selectedProps.attractionId ?? getFavoriteName(currentSelectedFeature);
+            currentSelectedFeature = findFeatureByAttractionId(id) || null;
             window.currentSelectedFeature = currentSelectedFeature;
         }
         
@@ -3761,14 +2960,11 @@ attractionsLayer.setZIndex(100);
             
             const name = getAttractionName(currentSelectedFeature);
             if (name) {
-                const attractionId = props.name;
+                const attractionId = props.name || getFavoriteName(currentSelectedFeature);
                 html += `<div style="display: flex; justify-content: space-between; align-items: center;">
-                    <h4 style="margin: 0;">${name}</h4>
-                    <button id="favoriteBtn" class="btn btn-sm" style="padding: 4px 12px; font-size: 0.8rem;" onclick="toggleFavorite('${attractionId.replace(/'/g, "\\'")}')">
-                        ⭐ ${t('favorites.title')}
-                    </button>
+                    <h4 style="margin: 0;">${escapeHtml(name)}</h4>
+                    ${renderFavoriteButton(attractionId)}
                 </div>`;
-                checkFavoriteStatus(attractionId);
             }
             
             const getTranslatedProp = function(key) {
@@ -3792,11 +2988,11 @@ attractionsLayer.setZIndex(100);
                     if (key === 'rating') {
                         html += `<p><span class="label">${t('attractions.rating')}:</span> ${'★'.repeat(value)}</p>`;
                     } else if (key === 'poetry') {
-                        html += `<div class="poetry-section"><p><span class="label">📜 ${t('attractions.poetry')}:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${value}</pre></div>`;
+                        html += `<div class="poetry-section"><p><span class="label">📜 ${t('attractions.poetry')}:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${escapeHtml(value)}</pre></div>`;
                     } else if (key === 'history') {
-                        html += `<p><span class="label">📖 ${t('attractions.historyLabel')}:</span></p><p style="text-indent: 2em; line-height: 1.7;">${value}</p>`;
+                        html += `<p><span class="label">📖 ${t('attractions.historyLabel')}:</span></p><p style="text-indent: 2em; line-height: 1.7;">${escapeHtml(value)}</p>`;
                     } else {
-                        html += `<p><span class="label">${getLabel(key)}:</span> ${value}</p>`;
+                        html += `<p><span class="label">${getLabel(key)}:</span> ${escapeHtml(value)}</p>`;
                     }
                 }
             });
@@ -3811,10 +3007,6 @@ document.getElementById('featureInfo').style.display = 'block';
         }
     }
 }
-
-document.addEventListener('DOMContentLoaded', function() {
-    // changeLanguage('zh');
-});
 
 // 自定义全屏按钮：让整个页面进入全屏
 function toggleCustomFullScreen() {
@@ -3984,11 +3176,15 @@ function startBufferAnalysis() {
         alert('请输入正确的缓冲区半径，例如：10、50、100');
         return;
     }
-    isBufferAnalysisSelecting = true;
 window.isBufferAnalysisSelecting = true;
     alert('缓冲区分析已开启：请点击一个景点作为分析中心。');
 
-    map.once('singleclick', function(evt) {
+    const version = analysisClearVersion;
+    if (bufferAnalysisSelectionKey) {
+        ol.Observable.unByKey(bufferAnalysisSelectionKey);
+    }
+    bufferAnalysisSelectionKey = map.once('singleclick', function(evt) {
+        bufferAnalysisSelectionKey = null;
         const centerFeature = map.forEachFeatureAtPixel(evt.pixel, function(feature, layer) {
             if (layer === attractionsLayer) {
                 return feature;
@@ -3997,7 +3193,6 @@ window.isBufferAnalysisSelecting = true;
         });
 
         if (!centerFeature) {
-    isBufferAnalysisSelecting = false;
     window.isBufferAnalysisSelecting = false;
 
     alert('请点击红色景点点位，不能点击空白地图区域。');
@@ -4053,8 +3248,9 @@ window.analysisResultLockUntil = Date.now() + 3000;
 showBufferAnalysisResult(centerName, radiusKm, resultFeatures);
 
 setTimeout(function () {
-    isBufferAnalysisSelecting = false;
-    window.isBufferAnalysisSelecting = false;
+    if (version === analysisClearVersion) {
+        window.isBufferAnalysisSelecting = false;
+    }
 }, 3000);
         map.getView().fit(bufferFeature.getGeometry().getExtent(), {
             padding: [80, 420, 80, 80],
@@ -4100,7 +3296,7 @@ function showBufferAnalysisResult(centerName, radiusKm, resultFeatures) {
     let html = `
         <h5 style="color:#b22126; font-weight:bold;">缓冲区分析结果</h5>
         <hr>
-        <p><strong>分析中心：</strong>${centerName}</p>
+        <p><strong>分析中心：</strong>${escapeHtml(centerName)}</p>
         <p><strong>缓冲半径：</strong>${radiusKm} 公里</p>
         <p><strong>范围内景点数量：</strong>${resultFeatures.length} 个</p>
         <hr>
@@ -4118,7 +3314,7 @@ function showBufferAnalysisResult(centerName, radiusKm, resultFeatures) {
 
             html += `
                 <div style="padding: 6px 0; border-bottom: 1px solid #ddd;">
-                    <strong>${index + 1}. ${name}</strong><br>
+                    <strong>${index + 1}. ${escapeHtml(name)}</strong><br>
                     <span>距离中心：${distanceKm} 公里</span>
                 </div>
             `;
@@ -4193,16 +3389,24 @@ function startOverlayAnalysis() {
         })
     });
 
-    map.addInteraction(drawInteraction);
+    const interaction = drawInteraction;
+    overlayAnalysisInteraction = interaction;
+    const version = analysisClearVersion;
+    map.addInteraction(interaction);
 
-    drawInteraction.on('drawend', function(evt) {
+    interaction.on('drawend', function(evt) {
         const analysisAreaFeature = evt.feature;
         analysisAreaFeature.set('analysisType', 'overlayArea');
 
         // drawend 触发时要素刚绘制完成，延迟 0 秒再移除交互，避免影响绘制收尾
         setTimeout(function() {
-            if (drawInteraction) {
-                map.removeInteraction(drawInteraction);
+            if (version !== analysisClearVersion || overlayAnalysisInteraction !== interaction) {
+                return;
+            }
+
+            overlayAnalysisInteraction = null;
+            if (drawInteraction === interaction) {
+                map.removeInteraction(interaction);
                 drawInteraction = null;
             }
 
@@ -4211,7 +3415,9 @@ function startOverlayAnalysis() {
 runOverlayAnalysis(analysisAreaFeature);
 
 setTimeout(function () {
-    window.isOverlayAnalysisDrawing = false;
+    if (version === analysisClearVersion) {
+        window.isOverlayAnalysisDrawing = false;
+    }
 }, 3000);
         }, 0);
     });
@@ -4374,125 +3580,10 @@ if (weatherPanel) {
 }
 }
 
-// 圆选查询：绘制一个圆，查询圆内的景点
-function startCircleSelect() {
-    clearDraw();
-
-    alert('圆选查询已开启：请在地图上拖拽绘制一个圆形范围。');
-
-    drawInteraction = new ol.interaction.Draw({
-        source: drawSource,
-        type: 'Circle',
-        style: new ol.style.Style({
-            fill: new ol.style.Fill({
-                color: 'rgba(0, 123, 255, 0.15)'
-            }),
-            stroke: new ol.style.Stroke({
-                color: '#007bff',
-                width: 3,
-                lineDash: [8, 6]
-            })
-        })
-    });
-
-    map.addInteraction(drawInteraction);
-
-    drawInteraction.on('drawend', function(evt) {
-        const circleGeometry = evt.feature.getGeometry();
-
-        // 圆心坐标，经纬度
-        const center = circleGeometry.getCenter();
-
-        // 圆半径，注意：当前地图是 EPSG:4326，所以这里的半径是“度”，不是米
-        const radiusDegree = circleGeometry.getRadius();
-
-        // 取圆右侧边界上的一个点
-        const edgePoint = [
-            center[0] + radiusDegree,
-            center[1]
-        ];
-
-        // 把半径转换成真实距离，单位：米
-        const radiusMeters = ol.sphere.getDistance(center, edgePoint, 6371008.8);
-
-        const results = [];
-
-        attractionsSource.getFeatures().forEach(function(feature) {
-            const geometry = feature.getGeometry();
-
-            if (!geometry) {
-                return;
-            }
-
-            const coordinate = geometry.getCoordinates();
-
-            // 计算景点到圆心的真实距离，单位：米
-            const distanceMeters = ol.sphere.getDistance(center, coordinate, 6371008.8);
-
-            if (distanceMeters <= radiusMeters) {
-                results.push(feature);
-            }
-        });
-
-        showSpatialQueryResult('圆选查询结果', results);
-
-        map.removeInteraction(drawInteraction);
-        drawInteraction = null;
-    });
-}
-
-// 多边形查询：绘制一个多边形，查询多边形范围内的景点
-function startPolygonSelect() {
-    clearDraw();
-
-    alert('多边形查询已开启：请在地图上依次点击绘制多边形，双击结束。');
-
-    drawInteraction = new ol.interaction.Draw({
-        source: drawSource,
-        type: 'Polygon',
-        style: new ol.style.Style({
-            fill: new ol.style.Fill({
-                color: 'rgba(255, 193, 7, 0.18)'
-            }),
-            stroke: new ol.style.Stroke({
-                color: '#ffc107',
-                width: 3,
-                lineDash: [8, 6]
-            })
-        })
-    });
-
-    map.addInteraction(drawInteraction);
-
-    drawInteraction.on('drawend', function(evt) {
-        const polygonGeometry = evt.feature.getGeometry();
-        const results = [];
-
-        attractionsSource.getFeatures().forEach(function(feature) {
-            const geometry = feature.getGeometry();
-
-            if (!geometry) {
-                return;
-            }
-
-            const coordinate = geometry.getCoordinates();
-
-            if (polygonGeometry.intersectsCoordinate(coordinate)) {
-                results.push(feature);
-            }
-        });
-
-        showSpatialQueryResult('多边形查询结果', results);
-
-        map.removeInteraction(drawInteraction);
-        drawInteraction = null;
-    });
-}
-
 // 显示空间查询结果到右侧属性面板
 function showSpatialQueryResult(title, results) {
     let html = `
-        <h5 style="color:#b22126; font-weight:bold;">${title}</h5>
+        <h5 style="color:#b22126; font-weight:bold;">${escapeHtml(title)}</h5>
         <hr>
         <p><strong>查询结果数量：</strong>${results.length} 个景点</p>
         <hr>
@@ -4510,9 +3601,9 @@ function showSpatialQueryResult(title, results) {
 
             html += `
                 <div style="padding: 8px 0; border-bottom: 1px solid #ddd;">
-                    <strong>${index + 1}. ${name}</strong><br>
-                    <span>类别：${category}</span><br>
-                    <span>地址：${address}</span>
+                    <strong>${index + 1}. ${escapeHtml(name)}</strong><br>
+                    <span>类别：${escapeHtml(category)}</span><br>
+                    <span>地址：${escapeHtml(address)}</span>
                 </div>
             `;
         });
@@ -4589,8 +3680,8 @@ function showAttributeSearchResult(keyword, category, results) {
     let html = `
         <h5 style="color:#b22126; font-weight:bold;">属性查询结果</h5>
         <hr>
-        <p><strong>关键词：</strong>${keyword || '未填写'}</p>
-        <p><strong>类别：</strong>${category || '全部类别'}</p>
+        <p><strong>关键词：</strong>${escapeHtml(keyword || '未填写')}</p>
+        <p><strong>类别：</strong>${escapeHtml(category || '全部类别')}</p>
         <p><strong>查询结果数量：</strong>${results.length} 个景点</p>
         <hr>
     `;
@@ -4609,11 +3700,11 @@ function showAttributeSearchResult(keyword, category, results) {
 
             html += `
                 <div style="padding: 8px 0; border-bottom: 1px solid #ddd;">
-                    <strong>${index + 1}. ${name}</strong><br>
-                    <span>类别：${category}</span><br>
-                    <span>地址：${address}</span><br>
+                    <strong>${index + 1}. ${escapeHtml(name)}</strong><br>
+                    <span>类别：${escapeHtml(category)}</span><br>
+                    <span>地址：${escapeHtml(address)}</span><br>
                     <button class="btn btn-sm btn-outline-primary mt-1"
-                            onclick="locateSearchResult(${coord[0]}, ${coord[1]})">
+                            data-attraction-action="locate" data-coordinates="${escapeHtml(JSON.stringify(coord ?? null))}">
                         定位
                     </button>
                 </div>
@@ -4642,16 +3733,28 @@ function locateSearchResult(lon, lat) {
     });
 }
 
-// 清除属性查询高亮结果
-function clearAttributeSearchResult() {
-    if (typeof searchResultSource !== 'undefined') {
-        searchResultSource.clear();
+let attractionsVisibleBeforeCluster;
+const clusterToggleButton = document.getElementById('clusterToggleButton');
+
+clusterLayer.on('change:visible', function() {
+    const isVisible = clusterLayer.getVisible();
+    clusterToggleButton?.classList.toggle('active', isVisible);
+    clusterToggleButton?.setAttribute('aria-pressed', String(isVisible));
+
+    if (!isVisible) {
+        attractionsVisibleBeforeCluster = undefined;
+    }
+});
+
+function closeClusterLayer() {
+    if (!clusterLayer.getVisible()) {
+        return;
     }
 
-    const keywordInput = document.getElementById('attrSearchKeyword');
-
-    if (keywordInput) {
-        keywordInput.value = '';
+    const restoreVisibility = attractionsVisibleBeforeCluster;
+    clusterLayer.setVisible(false);
+    if (restoreVisibility !== undefined) {
+        attractionsLayer.setVisible(restoreVisibility);
     }
 }
 
@@ -4660,6 +3763,7 @@ function toggleClusterLayer() {
     const isVisible = clusterLayer.getVisible();
 
     if (!isVisible) {
+        attractionsVisibleBeforeCluster = attractionsLayer.getVisible();
         clusterLayer.setVisible(true);
 
         // 开启聚类时，隐藏原来的景点点位，避免重叠
@@ -4672,12 +3776,8 @@ function toggleClusterLayer() {
 
         alert('聚类分析已开启：地图上的数字表示该区域聚合的景点数量。');
     } else {
-        clusterLayer.setVisible(false);
-
-        // 关闭聚类时，恢复原来的景点图层
-        attractionsLayer.setVisible(true);
-
-        alert('聚类分析已关闭，已恢复普通景点图层。');
+        closeClusterLayer();
+        alert(attractionsLayer.getVisible() ? '聚类分析已关闭，已恢复普通景点图层。' : '聚类分析已关闭。');
     }
 }
 
@@ -4751,16 +3851,16 @@ function showInfoPanel() {
 }
 
 // 清除叠加分析结果，包括绘制的黄色分析区域和高亮景点点
-function clearOverlayAnalysisResult() {
+function clearOverlayAnalysisResult(keepOtherDrawing = false) {
     if (typeof overlayAnalysisSource !== 'undefined' && overlayAnalysisSource) {
         overlayAnalysisSource.clear();
     }
 
-    // 如果叠加分析绘制交互还没结束，也一并移除，防止残留
-    if (typeof drawInteraction !== 'undefined' && drawInteraction) {
+    if (drawInteraction && (!keepOtherDrawing || drawInteraction === overlayAnalysisInteraction)) {
         map.removeInteraction(drawInteraction);
         drawInteraction = null;
     }
+    overlayAnalysisInteraction = null;
 }
 
 function closeInfoPanel() {
@@ -4971,6 +4071,7 @@ function startPolygonSelect() {
         })
     }));
 
+    spatialQueryRangeFeatures.add(polygonSelectFeature);
     drawSource.addFeature(polygonSelectFeature);
 
     // 左键单击：添加一个顶点
@@ -5140,35 +4241,6 @@ function clearCircleSelectListeners() {
 
 // 根据圆心和半径生成真实地理圆面
 // 适配当前项目 EPSG:4326 经纬度地图
-function createCircleSelectGeodesicCircle(centerCoord, radiusMeters, points) {
-    const lon = centerCoord[0] * Math.PI / 180;
-    const lat = centerCoord[1] * Math.PI / 180;
-    const earthRadius = 6371008.8;
-    const angularDistance = radiusMeters / earthRadius;
-
-    const coordinates = [];
-
-    for (let i = 0; i <= points; i++) {
-        const bearing = 2 * Math.PI * i / points;
-
-        const destLat = Math.asin(
-            Math.sin(lat) * Math.cos(angularDistance) +
-            Math.cos(lat) * Math.sin(angularDistance) * Math.cos(bearing)
-        );
-
-        const destLon = lon + Math.atan2(
-            Math.sin(bearing) * Math.sin(angularDistance) * Math.cos(lat),
-            Math.cos(angularDistance) - Math.sin(lat) * Math.sin(destLat)
-        );
-
-        coordinates.push([
-            destLon * 180 / Math.PI,
-            destLat * 180 / Math.PI
-        ]);
-    }
-
-    return new ol.geom.Polygon([coordinates]);
-}
 
 // 圆选查询：第一次左键确定圆心，第二次左键确认半径并查询
 function startCircleSelect() {
@@ -5205,7 +4277,7 @@ function startCircleSelect() {
             circleSelectStartCoord = currentCoord;
 
             circleSelectFeature = new ol.Feature({
-                geometry: createCircleSelectGeodesicCircle(circleSelectStartCoord, 1, 64)
+                geometry: createGeodesicCircle(circleSelectStartCoord, 1, 64)
             });
 
             circleSelectFeature.setProperties({
@@ -5224,6 +4296,7 @@ function startCircleSelect() {
                 })
             }));
 
+            spatialQueryRangeFeatures.add(circleSelectFeature);
             drawSource.addFeature(circleSelectFeature);
 
             return;
@@ -5247,7 +4320,7 @@ function startCircleSelect() {
             return;
         }
 
-        const finalCirclePolygon = createCircleSelectGeodesicCircle(
+        const finalCirclePolygon = createGeodesicCircle(
             circleSelectStartCoord,
             radiusMeters,
             128
@@ -5300,7 +4373,7 @@ function startCircleSelect() {
             6371008.8
         );
 
-        const previewCirclePolygon = createCircleSelectGeodesicCircle(
+        const previewCirclePolygon = createGeodesicCircle(
             circleSelectStartCoord,
             radiusMeters,
             96
@@ -5317,25 +4390,10 @@ function clearSpatialQueryRangeFeatures() {
         return;
     }
 
-    const queryTypes = [
-        'box_select',
-        'circle_select',
-        'polygon_select',
-        'spatial_query'
-    ];
-
-    const featuresToRemove = [];
-
     drawSource.getFeatures().forEach(function(feature) {
-        const featureType = feature.get('type');
-
-        if (queryTypes.includes(featureType)) {
-            featuresToRemove.push(feature);
+        if (spatialQueryRangeFeatures.has(feature)) {
+            drawSource.removeFeature(feature);
         }
-    });
-
-    featuresToRemove.forEach(function(feature) {
-        drawSource.removeFeature(feature);
     });
 
     // 顺手清空相关临时变量，避免下次查询受影响
@@ -5357,76 +4415,6 @@ function clearSpatialQueryRangeFeatures() {
 }
 
 // ===== 景点类别统一整理 =====
-// 1. 西湖、黄山、桂林山水、九寨沟、鼓浪屿归类为“自然风光”
-// 2. 长城、丽江古城归类为“文化景区”
-// 3. 原“名山大川”统一改为“自然风光”
-// 4. 没有类别的景点统一归类为“文化景区”
-function normalizeAttractionCategories() {
-    if (typeof attractionsSource === 'undefined' || !attractionsSource) {
-        return;
-    }
-
-    const natureAttractions = [
-        '西湖',
-        '黄山',
-        '桂林山水',
-        '九寨沟',
-        '鼓浪屿'
-    ];
-
-    const culturalAttractions = [
-        '长城',
-        '万里长城',
-        '丽江古城'
-    ];
-
-    attractionsSource.getFeatures().forEach(function(feature) {
-        const name = (
-            feature.get('name') ||
-            feature.get('title') ||
-            feature.get('名称') ||
-            ''
-        ).trim();
-
-        let category = feature.get('category');
-
-        if (typeof category === 'string') {
-            category = category.trim();
-        }
-
-        // 长城、丽江古城强制归类为文化景区
-        const isCulturalAttraction = culturalAttractions.some(function(item) {
-            return name.indexOf(item) !== -1;
-        });
-
-        if (isCulturalAttraction) {
-            feature.set('category', '文化景区');
-            return;
-        }
-
-        // 指定自然风光类景点
-        const isNatureAttraction = natureAttractions.some(function(item) {
-            return name.indexOf(item) !== -1;
-        });
-
-        if (isNatureAttraction) {
-            feature.set('category', '自然风光');
-            return;
-        }
-
-        // 原来的“名山大川”统一改为“自然风光”
-        if (category === '名山大川') {
-            feature.set('category', '自然风光');
-            return;
-        }
-
-        // 没有类别的景点统一改为“文化景区”
-        if (!category || category === '未分类' || category === '其他') {
-            feature.set('category', '文化景区');
-        }
-    });
-}
-
 // 页面加载后执行一次类别整理
 setTimeout(function() {
     normalizeAttractionCategories();
@@ -5637,6 +4625,10 @@ function escapeHtml(text) {
 }
 
 
+function displayHexColor(value) {
+    return typeof value === 'string' && /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(value) ? value : '#757575';
+}
+
 // 获取全部景点要素
 function getAllAttractionFeatures() {
     normalizeAttractionCategories();
@@ -5651,32 +4643,41 @@ function getAllAttractionFeatures() {
 }
 
 
-// 在弹窗里显示业务分析结果
-function showBusinessResult(title, html) {
-    const featureInfo = document.getElementById('featureInfo');
 
-    if (!featureInfo) {
-        alert(title);
-        return;
+
+function clearAnalysisLayers() {
+    analysisClearVersion++;
+    for (const key of [bufferAnalysisSelectionKey, serviceCircleSelectionKey]) {
+        if (key) {
+            ol.Observable.unByKey(key);
+        }
     }
+    bufferAnalysisSelectionKey = null;
+    serviceCircleSelectionKey = null;
+    window.isBufferAnalysisSelecting = false;
+    window.isOverlayAnalysisDrawing = false;
+    window.isServiceCircleSelecting = false;
+    window.bufferAnalysisResultLockUntil = 0;
+    window.analysisResultLockUntil = 0;
+    window.serviceCircleResultLockUntil = 0;
 
-    featureInfo.innerHTML = `
-        <h6 style="color:#b22126;font-weight:bold;margin-bottom:10px;">${title}</h6>
-        ${html}
-    `;
-
-    if (typeof showInfoPanel === 'function') {
-        showInfoPanel();
-    }
+    closeClusterLayer();
+    clearBusinessExpansionLayer(true);
+    bufferSource.clear();
+    searchResultSource.clear();
+    clearBoxSelectListeners();
+    clearCircleSelectListeners();
+    clearPolygonSelectListeners();
+    clearSpatialQueryRangeFeatures();
 }
 
-
-function clearBusinessExpansionLayer() {
+function clearBusinessExpansionLayer(keepOtherDrawing = false) {
+    heatmapLayer.setVisible(false);
     if (window.businessExpansionSource) {
         window.businessExpansionSource.clear();
     }
 
-    clearOverlayAnalysisResult();
+    clearOverlayAnalysisResult(keepOtherDrawing);
 }
 
 
@@ -5806,7 +4807,6 @@ function generateSmartRecommendation() {
     topFeatures.forEach(function(feature) {
         const name = getAttractionName(feature);
         const category = getAttractionCategory(feature);
-        const rating = getAttractionRating(feature).toFixed(1);
         const heat = getAttractionHeat(feature);
 
         let reason = `类别为${category}，评分：${getRatingDisplay(feature)}，综合热度 ${heat}`;
@@ -5819,7 +4819,7 @@ function generateSmartRecommendation() {
         html += `
             <li>
                 <strong>${escapeHtml(name)}</strong><br>
-                <span>类别：${escapeHtml(category)}；${reason}</span>
+                <span>类别：${escapeHtml(category)}；${escapeHtml(reason)}</span>
             </li>
         `;
     });
@@ -6133,34 +5133,6 @@ function showCulturalCreativeAnalysis() {
 
 
 // 生成真实地理圆
-function createBusinessGeodesicCircle(centerCoord, radiusMeters, points) {
-    const lon = centerCoord[0] * Math.PI / 180;
-    const lat = centerCoord[1] * Math.PI / 180;
-    const earthRadius = 6371008.8;
-    const angularDistance = radiusMeters / earthRadius;
-    const coordinates = [];
-
-    for (let i = 0; i <= points; i++) {
-        const bearing = 2 * Math.PI * i / points;
-
-        const destLat = Math.asin(
-            Math.sin(lat) * Math.cos(angularDistance) +
-            Math.cos(lat) * Math.sin(angularDistance) * Math.cos(bearing)
-        );
-
-        const destLon = lon + Math.atan2(
-            Math.sin(bearing) * Math.sin(angularDistance) * Math.cos(lat),
-            Math.cos(angularDistance) - Math.sin(lat) * Math.sin(destLat)
-        );
-
-        coordinates.push([
-            destLon * 180 / Math.PI,
-            destLat * 180 / Math.PI
-        ]);
-    }
-
-    return new ol.geom.Polygon([coordinates]);
-}
 
 
 function startServiceCircleAnalysis() {
@@ -6178,13 +5150,17 @@ function startServiceCircleAnalysis() {
     }
 
     // 关键：进入游客服务圈选点状态，防止普通景点属性框抢显示
-    isServiceCircleSelecting = true;
     window.isServiceCircleSelecting = true;
     window.serviceCircleResultLockUntil = Date.now() + 3000;
 
     alert('游客服务圈分析已开启：请在地图上单击一个景点作为服务圈中心。');
 
-    map.once('singleclick', function(evt) {
+    const version = analysisClearVersion;
+    if (serviceCircleSelectionKey) {
+        ol.Observable.unByKey(serviceCircleSelectionKey);
+    }
+    serviceCircleSelectionKey = map.once('singleclick', function(evt) {
+        serviceCircleSelectionKey = null;
         const selectedFeature = map.forEachFeatureAtPixel(
             evt.pixel,
             function(feature, layer) {
@@ -6200,7 +5176,6 @@ function startServiceCircleAnalysis() {
         );
 
         if (!selectedFeature) {
-            isServiceCircleSelecting = false;
             window.isServiceCircleSelecting = false;
 
             alert('没有选中景点，请重新点击“游客服务圈分析”，并单击地图上的景点标记。');
@@ -6213,7 +5188,7 @@ function startServiceCircleAnalysis() {
         const radiusMeters = radiusKm * 1000;
 
         const circleFeature = new ol.Feature({
-            geometry: createBusinessGeodesicCircle(centerCoord, radiusMeters, 128)
+            geometry: createGeodesicCircle(centerCoord, radiusMeters, 128)
         });
 
         circleFeature.setProperties({
@@ -6318,8 +5293,9 @@ function startServiceCircleAnalysis() {
 
         // 3 秒后解除游客服务圈选点状态
         setTimeout(function() {
-            isServiceCircleSelecting = false;
-            window.isServiceCircleSelecting = false;
+            if (version === analysisClearVersion) {
+                window.isServiceCircleSelecting = false;
+            }
         }, 3000);
     });
 }
@@ -6566,217 +5542,7 @@ function drawBusinessRoute(features) {
 }
 
 
-// 根据偏好筛选景点
-function filterFeaturesByPreference(preference) {
-    let features = getAllAttractionFeatures();
 
-    if (preference === 'history') {
-        features = features.filter(function(feature) {
-            return ['历史遗址', '古建筑', '文化景区'].includes(getAttractionCategory(feature));
-        });
-    }
-
-    if (preference === 'nature') {
-        features = features.filter(function(feature) {
-            return getAttractionCategory(feature) === '自然风光';
-        });
-    }
-
-    if (preference === 'ancient') {
-        features = features.filter(function(feature) {
-            return ['古建筑', '园林', '文化景区'].includes(getAttractionCategory(feature));
-        });
-    }
-
-    if (features.length === 0) {
-        features = getAllAttractionFeatures();
-    }
-
-    features.sort(function(a, b) {
-        return getAttractionHeat(b) - getAttractionHeat(a);
-    });
-
-    return features;
-}
-
-
-// 一键生成游览计划
-function generateTravelPlan() {
-    const duration = document.getElementById('travelPlanDuration').value;
-    const preference = document.getElementById('travelPlanPreference').value;
-
-    const durationConfig = {
-        half: {
-            title: '半日游计划',
-            count: 2,
-            intensity: '较低',
-            timeAdvice: '适合时间有限、希望轻量体验的游客，建议选择交通较便利、游览节奏较舒适的景点组合。'
-        },
-        one: {
-            title: '一日游计划',
-            count: 3,
-            intensity: '中等',
-            timeAdvice: '适合普通游客的一日游安排，建议上午安排核心景点，下午安排体验型或观光型景点。'
-        },
-        two: {
-            title: '两日游计划',
-            count: 5,
-            intensity: '较高',
-            timeAdvice: '适合深度游览游客，可以将文化体验、自然观光和文创消费结合起来，形成较完整的文旅体验。'
-        }
-    };
-
-    const preferenceConfig = getThemeRouteConfig(preference);
-    const config = durationConfig[duration];
-
-    let features = getThemeRouteFeatures(preference, config.count);
-
-    if (features.length < config.count) {
-        features = filterFeaturesByPreference(preference).slice(0, config.count);
-    }
-
-    if (features.length === 0) {
-        alert('当前没有可用于生成计划的景点数据。');
-        return;
-    }
-
-    drawBusinessRoute(features);
-
-    const totalDistanceKm = calculateRouteDistanceKm(features);
-    const planTitle = config.title + '：' + preferenceConfig.preferenceText;
-
-    let html = `
-        <p><strong>计划类型：</strong>${config.title}</p>
-        <p><strong>偏好方向：</strong>${preferenceConfig.preferenceText}</p>
-        <p><strong>推荐理由：</strong>${preferenceConfig.description} 系统综合考虑了景点类别、评分、热度和空间位置，优先选择代表性较强、展示价值较高、适合课程演示的景点。</p>
-        <p><strong>整体建议：</strong>${config.timeAdvice}</p>
-        <p><strong>预计路线距离：</strong>约 ${totalDistanceKm.toFixed(1)} 千米</p>
-        <p><strong>游览强度：</strong>${config.intensity}</p>
-        <hr>
-    `;
-
-    if (duration === 'half') {
-        html += `
-            <p><strong>半日游安排：</strong></p>
-            <ol>
-                <li>
-                    <strong>第一站：${escapeHtml(getAttractionName(features[0]))}</strong><br>
-                    推荐作为核心游览点。该景点热度较高，文化或景观识别度较强，适合在有限时间内快速形成游览记忆点。
-                </li>
-        `;
-
-        if (features[1]) {
-            html += `
-                <li>
-                    <strong>第二站：${escapeHtml(getAttractionName(features[1]))}</strong><br>
-                    推荐作为补充体验点。该景点可以与第一站形成主题补充，适合用于拍照打卡、休闲游览或文创消费延伸。
-                </li>
-            `;
-        }
-
-        html += `</ol>`;
-    }
-
-    if (duration === 'one') {
-        html += `
-            <p><strong>一日游安排：</strong></p>
-            <ol>
-                <li>
-                    <strong>上午：${escapeHtml(getAttractionName(features[0]))}</strong><br>
-                    上午适合安排代表性最强的核心景点，游客体力较好，适合进行深度参观、文化讲解和研学体验。
-                </li>
-                <li>
-                    <strong>中午：交通换乘与休息</strong><br>
-                    建议安排餐饮、休息和城市公共服务体验，可结合当地特色小吃、文创商店或游客服务中心。
-                </li>
-        `;
-
-        if (features[1]) {
-            html += `
-                <li>
-                    <strong>下午：${escapeHtml(getAttractionName(features[1]))}</strong><br>
-                    下午适合安排观光体验型景点，与上午景点形成内容互补，提升路线丰富度。
-                </li>
-            `;
-        }
-
-        if (features[2]) {
-            html += `
-                <li>
-                    <strong>傍晚：${escapeHtml(getAttractionName(features[2]))}</strong><br>
-                    傍晚适合安排轻量游览、拍照打卡或文创消费，提升游客停留时间和消费转化。
-                </li>
-            `;
-        }
-
-        html += `</ol>`;
-    }
-
-    if (duration === 'two') {
-        html += `
-            <p><strong>两日游安排：</strong></p>
-            <ol>
-                <li>
-                    <strong>第一天上午：${escapeHtml(getAttractionName(features[0]))}</strong><br>
-                    作为第一天核心景点，适合安排重点讲解和深度游览，帮助游客建立对主题路线的整体认知。
-                </li>
-        `;
-
-        if (features[1]) {
-            html += `
-                <li>
-                    <strong>第一天下午：${escapeHtml(getAttractionName(features[1]))}</strong><br>
-                    与上午景点形成主题衔接，适合进行补充观光、文化体验或城市漫游。
-                </li>
-            `;
-        }
-
-        if (features[2]) {
-            html += `
-                <li>
-                    <strong>第一天傍晚：${escapeHtml(getAttractionName(features[2]))}</strong><br>
-                    适合安排打卡、休闲和文创消费，增强游客夜间经济和城市停留体验。
-                </li>
-            `;
-        }
-
-        if (features[3]) {
-            html += `
-                <li>
-                    <strong>第二天上午：${escapeHtml(getAttractionName(features[3]))}</strong><br>
-                    第二天上午适合安排另一个具有代表性的景点，形成跨区域或跨主题的文旅联动。
-                </li>
-            `;
-        }
-
-        if (features[4]) {
-            html += `
-                <li>
-                    <strong>第二天下午：${escapeHtml(getAttractionName(features[4]))}</strong><br>
-                    作为收尾景点，适合安排休闲游览、购物体验和文创产品购买，提升路线完整度。
-                </li>
-            `;
-        }
-
-        html += `</ol>`;
-    }
-
-    html += `
-        <hr>
-        <p><strong>推荐结论：</strong></p>
-        <p>
-            本路线兼顾景点代表性、主题一致性和空间可达性，适合作为游客出行参考，也可以作为文旅平台进行产品设计的基础方案。
-            对于管理者而言，该计划可以用于引导游客在不同景点之间合理流动，减少单一热门景点压力，并提升周边景点的联动价值。
-        </p>
-        <p><strong>优化建议：</strong></p>
-        <p>
-            后续可进一步结合实时交通、门票预约、游客画像和季节因素，对游览顺序、停留时间和消费节点进行动态优化，
-            从而形成更加智能化的文旅推荐服务。
-        </p>
-    `;
-
-    showBusinessResult(planTitle, html);
-}
 
 
 // 根据关键词查找单个景点
@@ -6830,12 +5596,6 @@ function compareAttractions() {
     const pressure2 = getVisitorPressureInfo(feature2);
 
     let betterForCulture = value1.index >= value2.index ? feature1 : feature2;
-    let betterForLeisure = getAttractionCategory(feature1) === '自然风光' ? feature1 : feature2;
-
-    if (getAttractionCategory(feature2) === '自然风光' && getAttractionCategory(feature1) !== '自然风光') {
-        betterForLeisure = feature2;
-    }
-
     const html = `
         <p>地图中已用编号 1 和 2 高亮两个对比景点。</p>
 
@@ -7295,387 +6055,17 @@ function estimateThemeRouteCost() {
 // ===============================
 
 
-// 根据景点名称或属性判断所属城市
-function getAttractionCity(feature) {
-    const name = getAttractionName(feature);
-    const cityProp = feature.get('city') || feature.get('城市') || feature.get('area') || feature.get('地区') || '';
-
-    if (cityProp) {
-        return cityProp;
-    }
-
-    if (name.indexOf('故宫') !== -1 || name.indexOf('长城') !== -1 || name.indexOf('天坛') !== -1 || name.indexOf('颐和园') !== -1) {
-        return '北京';
-    }
-
-    if (name.indexOf('兵马俑') !== -1 || name.indexOf('大雁塔') !== -1 || name.indexOf('西安') !== -1) {
-        return '西安';
-    }
-
-    if (name.indexOf('西湖') !== -1 || name.indexOf('杭州') !== -1) {
-        return '杭州';
-    }
-
-    if (name.indexOf('苏州园林') !== -1 || name.indexOf('拙政园') !== -1 || name.indexOf('留园') !== -1 || name.indexOf('苏州') !== -1) {
-        return '苏州';
-    }
-
-    if (name.indexOf('黄山') !== -1) {
-        return '黄山';
-    }
-
-    if (name.indexOf('桂林') !== -1 || name.indexOf('漓江') !== -1 || name.indexOf('阳朔') !== -1) {
-        return '桂林';
-    }
-
-    if (name.indexOf('丽江') !== -1 || name.indexOf('玉龙雪山') !== -1) {
-        return '丽江';
-    }
-
-    if (name.indexOf('平遥') !== -1) {
-        return '平遥';
-    }
-
-    if (name.indexOf('鼓浪屿') !== -1 || name.indexOf('厦门') !== -1) {
-        return '厦门';
-    }
-
-    if (name.indexOf('九寨沟') !== -1) {
-        return '九寨沟';
-    }
-
-    return '其他城市';
-}
 
 
-// 按城市筛选景点
-function filterFeaturesByCity(features, city) {
-    if (!city || city === 'all') {
-        return features;
-    }
-
-    return features.filter(function(feature) {
-        return getAttractionCity(feature) === city;
-    });
-}
 
 
-// 按城市和偏好筛选景点
-function filterFeaturesByCityAndPreference(city, preference) {
-    let features = getAllAttractionFeatures();
-
-    // 先按城市过滤，避免半日游、一日游、两日游跨省推荐
-    features = filterFeaturesByCity(features, city);
-
-    // 再按偏好过滤
-    if (preference === 'history') {
-        features = features.filter(function(feature) {
-            return ['历史遗址', '古建筑', '文化景区'].includes(getAttractionCategory(feature));
-        });
-    }
-
-    if (preference === 'nature') {
-        features = features.filter(function(feature) {
-            return getAttractionCategory(feature) === '自然风光';
-        });
-    }
-
-    if (preference === 'ancient') {
-        features = features.filter(function(feature) {
-            return ['古建筑', '园林', '文化景区'].includes(getAttractionCategory(feature));
-        });
-    }
-
-    // 如果该城市里按偏好查不到，就退回该城市全部景点，但仍然不跨城市
-    if (features.length === 0 && city !== 'all') {
-        features = filterFeaturesByCity(getAllAttractionFeatures(), city);
-    }
-
-    // 如果选择全部城市，才允许从所有景点里补充
-    if (features.length === 0) {
-        features = getAllAttractionFeatures();
-    }
-
-    features.sort(function(a, b) {
-        return getAttractionHeat(b) - getAttractionHeat(a);
-    });
-
-    return features;
-}
-
-
-// 城市限定版：一键生成游览计划
-function generateTravelPlan() {
-    const citySelect = document.getElementById('travelPlanCity');
-    const city = citySelect ? citySelect.value : 'all';
-
-    const duration = document.getElementById('travelPlanDuration').value;
-    const preference = document.getElementById('travelPlanPreference').value;
-
-    const durationConfig = {
-        half: {
-            title: '半日游计划',
-            count: 2,
-            intensity: '较低',
-            timeAdvice: '半日游时间较短，适合安排同一城市内距离较近、游览压力较小的景点，不建议跨省或跨城市移动。'
-        },
-        one: {
-            title: '一日游计划',
-            count: 3,
-            intensity: '中等',
-            timeAdvice: '一日游适合在同一城市内安排核心景点和补充景点，上午重点游览，下午安排体验型或休闲型景点。'
-        },
-        two: {
-            title: '两日游计划',
-            count: 5,
-            intensity: '较高',
-            timeAdvice: '两日游可以在同一城市或周边区域内进行深度体验，适合加入文创消费、夜间经济和城市漫游内容。'
-        }
-    };
-
-    const preferenceConfig = getThemeRouteConfig(preference);
-    const config = durationConfig[duration];
-
-    let features = filterFeaturesByCityAndPreference(city, preference).slice(0, config.count);
-
-    if (features.length === 0) {
-        alert('当前城市没有可用于生成计划的景点数据，请更换城市或选择“全部城市 / 区域”。');
-        return;
-    }
-
-    drawBusinessRoute(features);
-
-    const totalDistanceKm = calculateRouteDistanceKm(features);
-    const cityText = city === 'all' ? '全部城市 / 区域' : city;
-    const planTitle = config.title + '：' + cityText + ' · ' + preferenceConfig.preferenceText;
-
-    let html = `
-        <p><strong>选择城市：</strong>${escapeHtml(cityText)}</p>
-        <p><strong>计划类型：</strong>${config.title}</p>
-        <p><strong>偏好方向：</strong>${preferenceConfig.preferenceText}</p>
-
-        <p><strong>推荐逻辑：</strong></p>
-        <p>
-            系统优先按照用户选择的城市范围筛选景点，再结合景点类别、评分、热度和文创潜力生成游览计划。
-            这样可以避免半日游、一日游、两日游出现跨省份、跨区域距离过远的问题，使推荐结果更符合真实旅游出行场景。
-        </p>
-
-        <p><strong>推荐理由：</strong></p>
-        <p>
-            ${preferenceConfig.description}
-            本次推荐限定在 <strong>${escapeHtml(cityText)}</strong> 范围内，优先选择该区域内代表性较强、游客关注度较高、主题匹配度较好的景点。
-            对于短时间旅游而言，同城游览可以减少交通时间，提高实际游览效率，也更适合游客进行拍照打卡、文化体验和文创消费。
-        </p>
-
-        <p><strong>整体建议：</strong>${config.timeAdvice}</p>
-        <p><strong>预计路线距离：</strong>约 ${totalDistanceKm.toFixed(1)} 千米</p>
-        <p><strong>游览强度：</strong>${config.intensity}</p>
-        <hr>
-    `;
-
-    if (features.length < config.count) {
-        html += `
-            <p style="color:#b22126;">
-                <strong>提示：</strong>
-                当前城市可用景点数量不足 ${config.count} 个，系统已根据现有数据生成简化版游览计划。
-                这在课程项目中是正常情况，也可以在报告中说明为“受示例数据量限制”。
-            </p>
-        `;
-    }
-
-    if (duration === 'half') {
-        html += `
-            <p><strong>半日游安排：</strong></p>
-            <ol>
-                <li>
-                    <strong>第一站：${escapeHtml(getAttractionName(features[0]))}</strong><br>
-                    推荐作为半日游核心景点。该景点在当前城市中具有较强代表性，适合游客在有限时间内完成重点游览。
-                    建议停留 1.5 到 2 小时，用于参观、拍照和了解景点文化背景。
-                </li>
-        `;
-
-        if (features[1]) {
-            html += `
-                <li>
-                    <strong>第二站：${escapeHtml(getAttractionName(features[1]))}</strong><br>
-                    推荐作为补充体验景点。该景点可以与第一站形成主题衔接，适合安排轻量游览、城市漫步或文创消费。
-                    如果游客时间紧张，也可以将该景点作为弹性备选点。
-                </li>
-            `;
-        }
-
-        html += `</ol>`;
-    }
-
-    if (duration === 'one') {
-        html += `
-            <p><strong>一日游安排：</strong></p>
-            <ol>
-                <li>
-                    <strong>上午：${escapeHtml(getAttractionName(features[0]))}</strong><br>
-                    上午建议安排城市中最具代表性的核心景点。此时游客体力较好，适合进行深度参观、文化讲解和研学体验。
-                </li>
-
-                <li>
-                    <strong>中午：城市休息与餐饮节点</strong><br>
-                    建议结合景点周边餐饮、游客服务中心或文创商店进行休息，提升游客停留时间和综合消费体验。
-                </li>
-        `;
-
-        if (features[1]) {
-            html += `
-                <li>
-                    <strong>下午：${escapeHtml(getAttractionName(features[1]))}</strong><br>
-                    下午适合安排主题互补型景点，与上午形成文化或景观上的衔接，避免路线内容单一。
-                </li>
-            `;
-        }
-
-        if (features[2]) {
-            html += `
-                <li>
-                    <strong>傍晚：${escapeHtml(getAttractionName(features[2]))}</strong><br>
-                    傍晚适合安排轻量游览、拍照打卡或文创购物。该阶段不宜安排过高强度项目，应以体验感和舒适度为主。
-                </li>
-            `;
-        }
-
-        html += `</ol>`;
-    }
-
-    if (duration === 'two') {
-        html += `
-            <p><strong>两日游安排：</strong></p>
-            <ol>
-                <li>
-                    <strong>第一天上午：${escapeHtml(getAttractionName(features[0]))}</strong><br>
-                    建议作为本次城市游览的核心景点，适合安排重点参观和文化讲解，帮助游客建立对该城市文旅资源的整体印象。
-                </li>
-        `;
-
-        if (features[1]) {
-            html += `
-                <li>
-                    <strong>第一天下午：${escapeHtml(getAttractionName(features[1]))}</strong><br>
-                    推荐安排与上午景点主题相关或空间距离较近的景点，减少交通转换成本，提高游览效率。
-                </li>
-            `;
-        }
-
-        if (features[2]) {
-            html += `
-                <li>
-                    <strong>第一天晚上：城市夜游与文创消费</strong><br>
-                    建议结合城市夜间经济、特色街区、文创商店或地方美食进行体验，提升旅游产品的完整度。
-                </li>
-            `;
-        }
-
-        if (features[3]) {
-            html += `
-                <li>
-                    <strong>第二天上午：${escapeHtml(getAttractionName(features[3]))}</strong><br>
-                    第二天上午适合安排另一个具有代表性的景点，形成对城市文化、自然或建筑资源的进一步补充。
-                </li>
-            `;
-        }
-
-        if (features[4]) {
-            html += `
-                <li>
-                    <strong>第二天下午：${escapeHtml(getAttractionName(features[4]))}</strong><br>
-                    作为收尾景点，适合安排轻松游览、购物和打卡，帮助游客形成完整的城市旅游记忆。
-                </li>
-            `;
-        }
-
-        html += `</ol>`;
-    }
-
-    html += `
-        <hr>
-
-        <p><strong>推荐结论：</strong></p>
-        <p>
-            本游览计划在城市范围内进行景点组合，避免短途旅游出现跨省份、跨区域距离过远的问题。
-            与原先直接按照全国景点热度推荐相比，城市限定后的路线更加符合实际出行逻辑，也更适合用于半日游、一日游和两日游产品设计。
-        </p>
-
-        <p><strong>业务建议：</strong></p>
-        <p>
-            对文旅平台而言，可以基于城市维度设计短途游产品，例如“北京一日文化游”“杭州半日休闲游”“苏州园林两日游”等。
-            这样既能提升推荐结果的实用性，也能更好地服务游客的真实决策需求。
-        </p>
-
-        <p><strong>后续优化方向：</strong></p>
-        <p>
-            后续还可以继续接入实时交通、酒店位置、门票预约、游客画像和开放时间数据，
-            进一步实现更精细化的同城游览路线推荐。
-        </p>
-    `;
-
-    showBusinessResult(planTitle, html);
-}
 
 // ===============================
 // 省份 + 城市 + 景点数据扩充版游览计划
 // ===============================
 
 
-// 重点省份与城市配置
-const provinceCityMap = {
-    '北京': ['北京'],
-    '陕西': ['西安'],
-    '浙江': ['杭州'],
-    '江苏': ['苏州'],
-    '安徽': ['黄山'],
-    '广西': ['桂林'],
-    '云南': ['丽江', '大理'],
-    '福建': ['厦门', '武夷山', '龙岩'],
-    '四川': ['阿坝', '成都', '乐山'],
-    '山西': ['晋中', '大同', '忻州'],
-    '河南': ['洛阳', '郑州', '开封'],
-    '山东': ['泰安', '济宁', '济南'],
-    '湖南': ['张家界', '岳阳', '湘西'],
-    '湖北': ['武汉', '十堰', '宜昌'],
-    '广东': ['广州', '韶关']
-};
 
-
-// 根据省份更新城市下拉框
-function updateTravelPlanCityOptions() {
-    const provinceSelect = document.getElementById('travelPlanProvince');
-    const citySelect = document.getElementById('travelPlanCity');
-
-    if (!provinceSelect || !citySelect) {
-        return;
-    }
-
-    const province = provinceSelect.value;
-    citySelect.innerHTML = '<option value="all">全部城市 / 区域</option>';
-
-    if (province === 'all') {
-        Object.keys(provinceCityMap).forEach(function(provinceName) {
-            provinceCityMap[provinceName].forEach(function(cityName) {
-                const option = document.createElement('option');
-                option.value = cityName;
-                option.textContent = provinceName + ' - ' + cityName;
-                citySelect.appendChild(option);
-            });
-        });
-
-        return;
-    }
-
-    const cities = provinceCityMap[province] || [];
-
-    cities.forEach(function(cityName) {
-        const option = document.createElement('option');
-        option.value = cityName;
-        option.textContent = cityName;
-        citySelect.appendChild(option);
-    });
-}
 
 
 // 景点数据扩充
@@ -7813,83 +6203,6 @@ if (!feature.get('address')) {
 
         attractionsSource.addFeature(feature);
     });
-}
-
-// 获取景点省份
-function getAttractionProvince(feature) {
-    const province = feature.get('province') || feature.get('省份') || '';
-    const name = getAttractionName(feature);
-
-    if (province) {
-        return province;
-    }
-
-    if (['故宫', '长城', '八达岭', '天坛', '颐和园'].some(key => name.indexOf(key) !== -1)) return '北京';
-    if (['兵马俑', '大雁塔', '华清宫','西安城墙', '华山'].some(key => name.indexOf(key) !== -1)) return '陕西';
-    if (['布达拉宫'].some(key => name.indexOf(key) !== -1)) return '西藏';
-    if (['承德避暑山庄'].some(key => name.indexOf(key) !== -1)) return '河北';
-    if (['西湖', '灵隐寺', '宋城'].some(key => name.indexOf(key) !== -1)) return '浙江';
-    if (['苏州园林', '拙政园', '虎丘'].some(key => name.indexOf(key) !== -1)) return '江苏';
-    if (['黄山', '宏村', '西递'].some(key => name.indexOf(key) !== -1)) return '安徽';
-    if (['桂林', '漓江', '阳朔'].some(key => name.indexOf(key) !== -1)) return '广西';
-    if (['丽江', '玉龙雪山', '大理', '束河', '崇圣寺三塔'].some(key => name.indexOf(key) !== -1)) return '云南';
-    if (['鼓浪屿', '厦门', '武夷山', '土楼'].some(key => name.indexOf(key) !== -1)) return '福建';
-    if (['九寨沟', '黄龙', '都江堰', '峨眉山'].some(key => name.indexOf(key) !== -1)) return '四川';
-    if (['平遥', '云冈', '五台山'].some(key => name.indexOf(key) !== -1)) return '山西';
-    if (['龙门石窟', '少林寺', '清明上河园'].some(key => name.indexOf(key) !== -1)) return '河南';
-    if (['泰山', '曲阜', '三孔', '趵突泉'].some(key => name.indexOf(key) !== -1)) return '山东';
-    if (['张家界', '岳阳楼', '凤凰古城'].some(key => name.indexOf(key) !== -1)) return '湖南';
-    if (['黄鹤楼', '武当山', '三峡大坝'].some(key => name.indexOf(key) !== -1)) return '湖北';
-    if (['广州塔', '陈家祠', '丹霞山'].some(key => name.indexOf(key) !== -1)) return '广东';
-
-    return '其他省份';
-}
-
-// 获取景点城市
-function getAttractionCity(feature) {
-    const city = feature.get('city') || feature.get('城市') || feature.get('area') || feature.get('地区') || '';
-    const name = getAttractionName(feature);
-
-    if (city) {
-        return city;
-    }
-
-    if (['故宫', '长城', '八达岭', '天坛', '颐和园'].some(key => name.indexOf(key) !== -1)) return '北京';
-    if (['兵马俑', '大雁塔', '华清宫', '西安城墙'].some(key => name.indexOf(key) !== -1)) return '西安';
-    if (['华山'].some(key => name.indexOf(key) !== -1)) return '渭南';
-    if (['布达拉宫'].some(key => name.indexOf(key) !== -1)) return '拉萨';
-    if (['承德避暑山庄'].some(key => name.indexOf(key) !== -1)) return '承德';
-    if (['西湖', '灵隐寺', '宋城'].some(key => name.indexOf(key) !== -1)) return '杭州';
-    if (['苏州园林', '拙政园', '虎丘'].some(key => name.indexOf(key) !== -1)) return '苏州';
-    if (['黄山', '宏村', '西递'].some(key => name.indexOf(key) !== -1)) return '黄山';
-    if (['桂林', '漓江', '阳朔'].some(key => name.indexOf(key) !== -1)) return '桂林';
-    if (['丽江', '玉龙雪山', '束河'].some(key => name.indexOf(key) !== -1)) return '丽江';
-    if (['大理', '崇圣寺三塔'].some(key => name.indexOf(key) !== -1)) return '大理';
-    if (['鼓浪屿', '厦门'].some(key => name.indexOf(key) !== -1)) return '厦门';
-    if (['武夷山'].some(key => name.indexOf(key) !== -1)) return '武夷山';
-    if (['土楼'].some(key => name.indexOf(key) !== -1)) return '龙岩';
-    if (['九寨沟', '黄龙'].some(key => name.indexOf(key) !== -1)) return '阿坝';
-    if (['都江堰'].some(key => name.indexOf(key) !== -1)) return '成都';
-    if (['峨眉山'].some(key => name.indexOf(key) !== -1)) return '乐山';
-    if (['平遥'].some(key => name.indexOf(key) !== -1)) return '晋中';
-    if (['云冈'].some(key => name.indexOf(key) !== -1)) return '大同';
-    if (['五台山'].some(key => name.indexOf(key) !== -1)) return '忻州';
-    if (['龙门石窟'].some(key => name.indexOf(key) !== -1)) return '洛阳';
-    if (['少林寺'].some(key => name.indexOf(key) !== -1)) return '郑州';
-    if (['清明上河园'].some(key => name.indexOf(key) !== -1)) return '开封';
-    if (['泰山'].some(key => name.indexOf(key) !== -1)) return '泰安';
-    if (['曲阜', '三孔'].some(key => name.indexOf(key) !== -1)) return '济宁';
-    if (['趵突泉'].some(key => name.indexOf(key) !== -1)) return '济南';
-    if (['张家界'].some(key => name.indexOf(key) !== -1)) return '张家界';
-    if (['岳阳楼'].some(key => name.indexOf(key) !== -1)) return '岳阳';
-    if (['凤凰古城'].some(key => name.indexOf(key) !== -1)) return '湘西';
-    if (['黄鹤楼'].some(key => name.indexOf(key) !== -1)) return '武汉';
-    if (['武当山'].some(key => name.indexOf(key) !== -1)) return '十堰';
-    if (['三峡大坝'].some(key => name.indexOf(key) !== -1)) return '宜昌';
-    if (['广州塔', '陈家祠'].some(key => name.indexOf(key) !== -1)) return '广州';
-    if (['丹霞山'].some(key => name.indexOf(key) !== -1)) return '韶关';
-
-    return '其他城市';
 }
 
 // 获取景点显示地址：优先使用原始 address；没有 address 时，用省、市、区县自动拼接
@@ -8386,78 +6699,6 @@ function getAttractionQueryName(feature) {
         feature.get('名称') ||
         '未命名景点'
     );
-}
-
-// 刷新景点查询下拉列表
-function refreshAttractionQueryDropdown() {
-    const menu = document.getElementById('attractionQueryMenu');
-    const button = document.getElementById('attractionQueryButton');
-
-    if (!menu) {
-        console.warn('没有找到 attractionQueryMenu，请检查 index.html 中景点查询下拉列表是否添加了 id。');
-        return;
-    }
-
-    if (typeof attractionsSource === 'undefined' || !attractionsSource) {
-        return;
-    }
-
-    const features = attractionsSource.getFeatures().filter(function(feature) {
-        return feature.getGeometry();
-    });
-
-    // 按省份、城市、名称简单排序，显示更整齐
-    features.sort(function(a, b) {
-        const provinceA = a.get('province') || '';
-        const provinceB = b.get('province') || '';
-        const cityA = a.get('city') || '';
-        const cityB = b.get('city') || '';
-        const nameA = getAttractionQueryName(a);
-        const nameB = getAttractionQueryName(b);
-
-        return (provinceA + cityA + nameA).localeCompare(provinceB + cityB + nameB, 'zh-CN');
-    });
-
-    window.attractionQueryFeatureList = features;
-
-    menu.innerHTML = '';
-
-    if (features.length === 0) {
-        menu.innerHTML = '<li><span class="dropdown-item text-muted">暂无景点数据</span></li>';
-        return;
-    }
-
-    features.forEach(function(feature, index) {
-        const name = getAttractionQueryName(feature);
-        const province = getAttractionProvince(feature);
-const city = getAttractionCity(feature);
-const category = feature.get('category') || '文化景区';
-
-// 顺便把推断出来的省份和城市写回景点属性，后面其他功能也能用
-feature.set('province', province);
-feature.set('city', city);
-        const li = document.createElement('li');
-        const a = document.createElement('a');
-
-        a.className = 'dropdown-item';
-        a.href = '#';
-
-        // 下拉列表显示：省份-城市-景点名
-        a.textContent = province + ' ' + city + ' · ' + name;
-
-        a.onclick = function(event) {
-            event.preventDefault();
-
-            if (button) {
-                button.textContent = name;
-            }
-
-            selectAttractionFromQueryDropdown(index);
-        };
-
-        li.appendChild(a);
-        menu.appendChild(li);
-    });
 }
 
 // 点击景点查询下拉列表中的景点后：
@@ -9009,7 +7250,6 @@ function isRoutePlanAttractionSelect(select) {
     }
 
     const id = (select.id || '').toLowerCase();
-    const name = (select.name || '').toLowerCase();
     const text = (select.parentElement ? select.parentElement.innerText : '').toLowerCase();
 
     // 明确排除路线方式、交通方式之类的 select
@@ -9479,16 +7719,10 @@ const LOCAL_FAVORITES_KEY = 'zhiyou_mingcheng_favorites';
 
 // 读取收藏夹
 function getLocalFavorites() {
-    const data = localStorage.getItem(LOCAL_FAVORITES_KEY);
-
-    if (!data) {
-        return [];
-    }
-
     try {
-        return JSON.parse(data);
+        const favorites = JSON.parse(localStorage.getItem(LOCAL_FAVORITES_KEY) || '[]');
+        return Array.isArray(favorites) ? favorites : [];
     } catch (e) {
-        localStorage.removeItem(LOCAL_FAVORITES_KEY);
         return [];
     }
 }
@@ -9510,39 +7744,36 @@ function getFavoriteName(feature) {
 }
 
 // 根据 attractionId 找到对应景点
+function getAttractionFavoriteIds(feature) {
+    return ['id', 'attractionId', 'name', 'title', '名称']
+        .map(key => feature.get(key))
+        .filter(value => value !== undefined && value !== null && value !== '');
+}
+
 function findFeatureByAttractionId(attractionId) {
     if (typeof attractionsSource === 'undefined' || !attractionsSource) {
         return null;
     }
 
     const targetId = String(attractionId);
-
-    return attractionsSource.getFeatures().find(function(feature) {
-        const ids = [
-            feature.get('id'),
-            feature.get('attractionId'),
-            feature.get('name'),
-            feature.get('title'),
-            feature.get('名称')
-        ];
-
-        return ids.some(function(item) {
-            return String(item) === targetId;
-        });
-    });
+    return attractionsSource.getFeatures().find(feature =>
+        getAttractionFavoriteIds(feature).some(id => String(id) === targetId));
 }
 
-// 判断是否已经收藏
-function isFavorite(attractionId) {
-    const favorites = getLocalFavorites();
+function matchesFavorite(item, attractionId, feature) {
+    const storedId = item?.id;
+    if (storedId === undefined || storedId === null || storedId === '') return false;
+    return String(storedId) === String(attractionId) || Boolean(feature &&
+        getAttractionFavoriteIds(feature).some(id => String(id) === String(storedId)));
+}
 
-    return favorites.some(function(item) {
-        return String(item.id) === String(attractionId);
-    });
+function isFavorite(attractionId) {
+    const feature = findFeatureByAttractionId(attractionId);
+    return getLocalFavorites().some(item => matchesFavorite(item, attractionId, feature));
 }
 
 // 切换收藏状态
-// 兼容你现在按钮里的 onclick="toggleFavorite('xxx')"
+// 使用详情按钮绑定的景点标识
 function toggleFavorite(attractionId) {
     const feature = findFeatureByAttractionId(attractionId);
 
@@ -9553,16 +7784,13 @@ function toggleFavorite(attractionId) {
 
     let favorites = getLocalFavorites();
 
-    const exists = favorites.some(function(item) {
-        return String(item.id) === String(attractionId);
-    });
+    const matches = item => matchesFavorite(item, attractionId, feature);
+    const exists = favorites.some(matches);
 
     const name = getFavoriteName(feature);
 
     if (exists) {
-        favorites = favorites.filter(function(item) {
-            return String(item.id) !== String(attractionId);
-        });
+        favorites = favorites.filter(item => !matches(item));
 
         saveLocalFavorites(favorites);
         alert('已取消收藏：' + name);
@@ -9586,25 +7814,36 @@ function toggleFavorite(attractionId) {
         alert('已收藏：' + name);
     }
 
-    updateFavoriteButton(attractionId);
+    refreshFavoriteViews();
 }
 
 // 更新收藏按钮状态
-function updateFavoriteButton(attractionId) {
+function getFavoriteButtonState(attractionId) {
+    const saved = isFavorite(attractionId);
+    return {
+        className: saved ? 'btn btn-sm btn-warning' : 'btn btn-sm btn-outline-warning',
+        label: '⭐ ' + (saved ? t('favorites.favorited') : t('attractions.favorite'))
+    };
+}
+
+function renderFavoriteButton(attractionId) {
+    const { className, label } = getFavoriteButtonState(attractionId);
+    return `<button id="favoriteBtn" class="${className}" style="padding: 4px 12px; font-size: 0.8rem;"
+        data-attraction-id="${escapeHtml(attractionId)}" data-attraction-action="toggle-favorite">${label}</button>`;
+}
+
+function updateFavoriteButton() {
     const btn = document.getElementById('favoriteBtn');
+    if (!btn) return;
+    const { className, label } = getFavoriteButtonState(btn.dataset.attractionId);
+    btn.className = className;
+    btn.textContent = label;
+}
 
-    if (!btn) {
-        return;
-    }
-
-    if (isFavorite(attractionId)) {
-        btn.innerHTML = '⭐ 已收藏';
-        btn.classList.add('btn-warning');
-        btn.classList.remove('btn-outline-warning');
-    } else {
-        btn.innerHTML = '⭐ 收藏';
-        btn.classList.remove('btn-warning');
-        btn.classList.add('btn-outline-warning');
+function refreshFavoriteViews() {
+    updateFavoriteButton();
+    if (document.getElementById('favoritesPanel')?.style.display === 'block') {
+        showFavorites();
     }
 }
 
@@ -9641,18 +7880,18 @@ function showFavorites() {
     favorites.forEach(function(item) {
         html += `
             <div class="favorite-item" style="border-bottom:1px dashed #c9a227;padding:10px 0;">
-                <div style="font-weight:bold;color:#b22126;">${item.name}</div>
+                <div style="font-weight:bold;color:#b22126;">${escapeHtml(item.name)}</div>
                 <div style="font-size:13px;margin-top:4px;">
-                    ${item.province || ''} ${item.city || ''} · ${item.category || '景点'}
+                    ${escapeHtml(item.province || '')} ${escapeHtml(item.city || '')} · ${escapeHtml(item.category || '景点')}
                 </div>
                 <div style="font-size:13px;color:#666;margin-top:4px;">
-                    ${item.description || '暂无简介'}
+                    ${escapeHtml(item.description || '暂无简介')}
                 </div>
                 <div style="margin-top:8px;">
-                    <button class="btn btn-sm btn-outline-primary" onclick="locateFavoriteAttraction('${String(item.id).replace(/'/g, "\\'")}')">
+                    <button class="btn btn-sm btn-outline-primary" data-attraction-action="locate-favorite" data-attraction-id="${escapeHtml(item.id)}">
                         定位
                     </button>
-                    <button class="btn btn-sm btn-outline-danger" onclick="removeFavorite('${String(item.id).replace(/'/g, "\\'")}')">
+                    <button class="btn btn-sm btn-outline-danger" data-attraction-action="remove-favorite" data-attraction-id="${escapeHtml(item.id)}">
                         删除
                     </button>
                 </div>
@@ -9670,6 +7909,47 @@ function showFavorites() {
     panel.style.display = 'block';
 }
 
+document.addEventListener('click', function (event) {
+    const control = event.target?.closest?.('[data-attraction-action]');
+    if (!control) return;
+
+    const { attractionAction, attractionId, coordinates, trackIndex } = control.dataset;
+    switch (attractionAction) {
+        case 'query':
+            queryAttraction(attractionId);
+            break;
+        case 'focus':
+        case 'locate': {
+            const coords = JSON.parse(coordinates);
+            if (!Array.isArray(coords) || !Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) return;
+            if (attractionAction === 'focus') focusAttraction(coords);
+            else locateSearchResult(coords[0], coords[1]);
+            break;
+        }
+        case 'select-track': {
+            const index = Number(trackIndex);
+            if (Number.isInteger(index) && index >= 0 && index < savedTracks.length) selectTrack(index);
+            break;
+        }
+        case 'toggle-favorite':
+            toggleFavorite(attractionId);
+            break;
+        case 'locate-favorite':
+            locateFavoriteAttraction(attractionId);
+            break;
+        case 'remove-favorite':
+            removeFavorite(attractionId);
+            break;
+        case 'view-server-favorite':
+            viewFavoriteOnMap(attractionId);
+            break;
+        case 'remove-server-favorite':
+            event.stopPropagation();
+            removeFavoriteFromPanel(attractionId);
+            break;
+    }
+});
+
 // 删除单个收藏
 function removeFavorite(attractionId) {
     let favorites = getLocalFavorites();
@@ -9679,7 +7959,7 @@ function removeFavorite(attractionId) {
     });
 
     saveLocalFavorites(favorites);
-    showFavorites();
+    refreshFavoriteViews();
 }
 
 // 关闭收藏夹
@@ -9698,7 +7978,7 @@ function clearAllFavorites() {
     }
 
     localStorage.removeItem(LOCAL_FAVORITES_KEY);
-    showFavorites();
+    refreshFavoriteViews();
 }
 
 // 定位收藏景点
@@ -9732,24 +8012,6 @@ function locateFavoriteAttraction(attractionId) {
     }, 300);
 }
 
-// 兼容线上部署：修复旧代码中调用 fixCustomAttractionData 报错的问题
-function fixCustomAttractionData() {
-    if (typeof supplementProvinceCityAttractions === 'function') {
-        supplementProvinceCityAttractions();
-    }
-
-    if (typeof normalizeAttractionCategories === 'function') {
-        normalizeAttractionCategories();
-    }
-
-    if (typeof normalizeAttractionProvinceCityFields === 'function') {
-        normalizeAttractionProvinceCityFields();
-    }
-
-    if (typeof refreshAllQueryAnalysisDropdowns === 'function') {
-        refreshAllQueryAnalysisDropdowns();
-    }
-}
 
 
 
@@ -9818,375 +8080,9 @@ setTimeout(removeDuplicateAttractionsByName, 1800);
 setTimeout(removeDuplicateAttractionsByName, 3500);
 setTimeout(removeDuplicateAttractionsByName, 6000);
 
-// =====================================================
-// GitHub Pages 路线规划 / 模拟轨迹最终修复版
-// 作用：
-// 1. 路线不再是大圆弧，而是折线路线
-// 2. 轨迹播放速度变慢
-// 3. 路线最后一个点强制落在终点景点坐标上
-// 请放在 main.js 最下面
-// =====================================================
-(function () {
-    if (window.__staticRouteFinalPatchInstalled) {
-        return;
-    }
-
-    window.__staticRouteFinalPatchInstalled = true;
-
-    const oldFetch = window.fetch.bind(window);
-
-    function makeJsonResponse(data) {
-        return Promise.resolve(
-            new Response(JSON.stringify(data), {
-                status: 200,
-                headers: {
-                    'Content-Type': 'application/json; charset=utf-8'
-                }
-            })
-        );
-    }
-
-    function getUrlParam(urlText, key) {
-        try {
-            const query = urlText.split('?')[1] || '';
-            const params = new URLSearchParams(query);
-            return params.get(key) || '';
-        } catch (e) {
-            return '';
-        }
-    }
-
-    // 支持 [110,25]、110,25、"110.1,25.2" 这几种坐标格式
-    function parseCoordinateText(text) {
-        if (!text) {
-            return null;
-        }
-
-        text = decodeURIComponent(String(text)).trim();
-
-        try {
-            const jsonValue = JSON.parse(text);
-            if (
-                Array.isArray(jsonValue) &&
-                jsonValue.length >= 2 &&
-                !isNaN(Number(jsonValue[0])) &&
-                !isNaN(Number(jsonValue[1]))
-            ) {
-                return [Number(jsonValue[0]), Number(jsonValue[1])];
-            }
-        } catch (e) {}
-
-        const match = text.match(/(-?\d+(\.\d+)?)\s*,\s*(-?\d+(\.\d+)?)/);
-
-        if (match) {
-            const lon = Number(match[1]);
-            const lat = Number(match[3]);
-
-            if (!isNaN(lon) && !isNaN(lat)) {
-                return [lon, lat];
-            }
-        }
-
-        return null;
-    }
-
-    function getFeatureName(feature) {
-        if (!feature) {
-            return '';
-        }
-
-        return (
-            feature.get('name') ||
-            feature.get('title') ||
-            feature.get('名称') ||
-            feature.get('id') ||
-            ''
-        );
-    }
-
-    // 根据景点名称找到坐标
-    function findAttractionCoordinateByName(nameText) {
-        if (!nameText || typeof attractionsSource === 'undefined' || !attractionsSource) {
-            return null;
-        }
-
-        const keyword = decodeURIComponent(String(nameText)).trim();
-
-        if (!keyword) {
-            return null;
-        }
-
-        const features = attractionsSource.getFeatures();
-
-        let foundFeature = features.find(function (feature) {
-            const name = getFeatureName(feature);
-            return name === keyword;
-        });
-
-        if (!foundFeature) {
-            foundFeature = features.find(function (feature) {
-                const name = getFeatureName(feature);
-                return name && (name.includes(keyword) || keyword.includes(name));
-            });
-        }
-
-        if (foundFeature && foundFeature.getGeometry()) {
-            const coord = foundFeature.getGeometry().getCoordinates();
-            return [Number(coord[0]), Number(coord[1])];
-        }
-
-        return null;
-    }
-
-    function resolveRoutePoint(text) {
-        return parseCoordinateText(text) || findAttractionCoordinateByName(text);
-    }
-
-    function calculateDistanceMeters(coord1, coord2) {
-        if (
-            typeof ol !== 'undefined' &&
-            ol.sphere &&
-            typeof ol.sphere.getDistance === 'function'
-        ) {
-            return ol.sphere.getDistance(coord1, coord2);
-        }
-
-        const dx = coord1[0] - coord2[0];
-        const dy = coord1[1] - coord2[1];
-
-        return Math.sqrt(dx * dx + dy * dy) * 111000;
-    }
-
-    // 把一个线段拆成很多点，点越多，模拟轨迹播放越慢
-    function densifySegment(start, end, count) {
-        const coords = [];
-
-        for (let i = 0; i <= count; i++) {
-            const t = i / count;
-
-            const lon = start[0] + (end[0] - start[0]) * t;
-            const lat = start[1] + (end[1] - start[1]) * t;
-
-            coords.push([
-                Number(lon.toFixed(6)),
-                Number(lat.toFixed(6))
-            ]);
-        }
-
-        return coords;
-    }
-
-    // 生成不那么平滑的折线路径
-    function createBrokenLineRoute(start, end) {
-        const dx = end[0] - start[0];
-        const dy = end[1] - start[1];
-
-        // 远距离路线多给几个折点，避免一条大弧线
-        const p1 = [
-            start[0] + dx * 0.25,
-            start[1] + dy * 0.08
-        ];
-
-        const p2 = [
-            start[0] + dx * 0.48,
-            start[1] + dy * 0.42
-        ];
-
-        const p3 = [
-            start[0] + dx * 0.72,
-            start[1] + dy * 0.70
-        ];
-
-        const keyPoints = [
-            start,
-            p1,
-            p2,
-            p3,
-            end
-        ];
-
-        let result = [];
-
-        for (let i = 0; i < keyPoints.length - 1; i++) {
-            const segment = densifySegment(keyPoints[i], keyPoints[i + 1], 28);
-
-            if (i > 0) {
-                segment.shift();
-            }
-
-            result = result.concat(segment);
-        }
-
-        // 关键：最后一个点强制等于终点坐标
-        result[result.length - 1] = [
-            Number(end[0].toFixed(6)),
-            Number(end[1].toFixed(6))
-        ];
-
-        return result;
-    }
-
-    // 多个景点：起点 -> 途经点 -> 终点
-    function createRouteThroughPoints(points) {
-        let result = [];
-
-        for (let i = 0; i < points.length - 1; i++) {
-            const part = createBrokenLineRoute(points[i], points[i + 1]);
-
-            if (i > 0) {
-                part.shift();
-            }
-
-            result = result.concat(part);
-        }
-
-        const finalPoint = points[points.length - 1];
-
-        // 再次强制最后落点为终点景点
-        result[result.length - 1] = [
-            Number(finalPoint[0].toFixed(6)),
-            Number(finalPoint[1].toFixed(6))
-        ];
-
-        return result;
-    }
-
-    function coordsToPolyline(coords) {
-        return coords.map(function (coord) {
-            return coord[0] + ',' + coord[1];
-        }).join(';');
-    }
-
-    function parseWaypoints(urlText) {
-        const waypointText =
-            getUrlParam(urlText, 'waypoints') ||
-            getUrlParam(urlText, 'waypoint') ||
-            getUrlParam(urlText, 'via') ||
-            '';
-
-        if (!waypointText) {
-            return [];
-        }
-
-        const decoded = decodeURIComponent(waypointText);
-
-        return decoded
-            .split(/[;|]/)
-            .map(function (item) {
-                return resolveRoutePoint(item);
-            })
-            .filter(function (coord) {
-                return coord && coord.length >= 2;
-            });
-    }
-
-    function createStaticRouteResponse(urlText) {
-        const originText =
-            getUrlParam(urlText, 'origin') ||
-            getUrlParam(urlText, 'start') ||
-            getUrlParam(urlText, 'from') ||
-            '';
-
-        const destinationText =
-            getUrlParam(urlText, 'destination') ||
-            getUrlParam(urlText, 'end') ||
-            getUrlParam(urlText, 'to') ||
-            '';
-
-        let start = resolveRoutePoint(originText);
-        let end = resolveRoutePoint(destinationText);
-        const waypoints = parseWaypoints(urlText);
-
-        if (!start && typeof map !== 'undefined') {
-            start = map.getView().getCenter();
-        }
-
-        if (!end && typeof map !== 'undefined') {
-            const center = map.getView().getCenter();
-            end = [center[0] + 0.05, center[1] + 0.05];
-        }
-
-        if (!start) {
-            start = [116.397, 39.908];
-        }
-
-        if (!end) {
-            end = [116.407, 39.918];
-        }
-
-        const routePoints = [start].concat(waypoints).concat([end]);
-
-        const routeCoords = createRouteThroughPoints(routePoints);
-
-        let totalDistance = 0;
-
-        for (let i = 0; i < routePoints.length - 1; i++) {
-            totalDistance += calculateDistanceMeters(routePoints[i], routePoints[i + 1]);
-        }
-
-        // 时间故意放大一些，让“播放轨迹”慢一点
-        const duration = Math.max(1200, totalDistance / 4);
-
-        return {
-            status: '1',
-            info: 'GitHub Pages 静态折线路线',
-            route: {
-                origin: start.join(','),
-                destination: end.join(','),
-                paths: [
-                    {
-                        distance: String(Math.round(totalDistance)),
-                        duration: String(Math.round(duration)),
-                        strategy: '静态模拟折线路线',
-                        steps: [
-                            {
-                                instruction: '沿静态模拟路线行进',
-                                road: '模拟旅游路线',
-                                distance: String(Math.round(totalDistance)),
-                                duration: String(Math.round(duration)),
-                                polyline: coordsToPolyline(routeCoords)
-                            }
-                        ]
-                    }
-                ]
-            }
-        };
-    }
-
-    // 最终拦截 /api/route
-    // 这个放在 main.js 最下面，所以优先级比前面的补丁更高
-    window.fetch = function (input, init) {
-        const urlText = typeof input === 'string'
-            ? input
-            : input && input.url
-                ? input.url
-                : '';
-
-        const lowerUrl = urlText.toLowerCase();
-
-        if (lowerUrl.includes('api/route')) {
-            return makeJsonResponse(createStaticRouteResponse(urlText));
-        }
-
-        return oldFetch(input, init);
-    };
-
-    // 给可能存在的全局速度变量降速
-    window.trackPlaybackSpeed = 0.45;
-    window.trackSpeed = 0.45;
-    window.routeAnimationSpeed = 0.45;
-})();
 
 // =====================================================
-// 高德 API 稳定接入版：路线规划 / 模拟轨迹 / 天气面板
-// 功能：
-// 1. 拦截原来的 /api/route，让路线规划调用高德真实道路路线
-// 2. 模拟轨迹使用高德返回的真实路线坐标
-// 3. 轨迹终点强制落在终点景点坐标上
-// 4. 天气调用高德 AMap.Weather
-// 5. 空气质量、人流量使用合理演示数据
-// 6. 天气框默认隐藏，点击景点后显示，可手动关闭
-// 请放在 main.js 最下面
+// 高德天气兼容：天气面板、演示空气质量和人流量
 // =====================================================
 (function () {
     if (window.__amapStablePatchInstalled) {
@@ -10195,31 +8091,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
     window.__amapStablePatchInstalled = true;
 
-    const oldFetch = window.fetch.bind(window);
-
-    let currentWeatherFeature = null;
     let weatherPanelClosed = true;
-
-    function makeJsonResponse(data) {
-        return Promise.resolve(
-            new Response(JSON.stringify(data), {
-                status: 200,
-                headers: {
-                    'Content-Type': 'application/json; charset=utf-8'
-                }
-            })
-        );
-    }
-
-    function getUrlParam(urlText, key) {
-        try {
-            const query = urlText.split('?')[1] || '';
-            const params = new URLSearchParams(query);
-            return params.get(key) || '';
-        } catch (e) {
-            return '';
-        }
-    }
 
     function getFeatureName(feature) {
         if (!feature) return '';
@@ -10253,353 +8125,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         }
 
         return feature.get('city') || feature.get('城市') || '';
-    }
-
-    function parseCoordinateText(text) {
-        if (!text) return null;
-
-        text = decodeURIComponent(String(text)).trim();
-
-        try {
-            const jsonValue = JSON.parse(text);
-
-            if (
-                Array.isArray(jsonValue) &&
-                jsonValue.length >= 2 &&
-                !isNaN(Number(jsonValue[0])) &&
-                !isNaN(Number(jsonValue[1]))
-            ) {
-                return [Number(jsonValue[0]), Number(jsonValue[1])];
-            }
-        } catch (e) {}
-
-        const match = text.match(/(-?\d+(\.\d+)?)\s*,\s*(-?\d+(\.\d+)?)/);
-
-        if (match) {
-            const lon = Number(match[1]);
-            const lat = Number(match[3]);
-
-            if (!isNaN(lon) && !isNaN(lat)) {
-                return [lon, lat];
-            }
-        }
-
-        return null;
-    }
-
-    function findAttractionCoordinateByName(nameText) {
-        if (!nameText || typeof attractionsSource === 'undefined' || !attractionsSource) {
-            return null;
-        }
-
-        const keyword = decodeURIComponent(String(nameText)).trim();
-
-        if (!keyword) return null;
-
-        const features = attractionsSource.getFeatures();
-
-        let foundFeature = features.find(function (feature) {
-            return getFeatureName(feature) === keyword;
-        });
-
-        if (!foundFeature) {
-            foundFeature = features.find(function (feature) {
-                const name = getFeatureName(feature);
-                return name && (name.includes(keyword) || keyword.includes(name));
-            });
-        }
-
-        if (foundFeature && foundFeature.getGeometry()) {
-            const coord = foundFeature.getGeometry().getCoordinates();
-            return [Number(coord[0]), Number(coord[1])];
-        }
-
-        return null;
-    }
-
-    function resolveRoutePoint(text) {
-        return parseCoordinateText(text) || findAttractionCoordinateByName(text);
-    }
-
-    function parseWaypoints(urlText) {
-        const waypointText =
-            getUrlParam(urlText, 'waypoints') ||
-            getUrlParam(urlText, 'waypoint') ||
-            getUrlParam(urlText, 'via') ||
-            '';
-
-        if (!waypointText) return [];
-
-        return decodeURIComponent(waypointText)
-            .split(/[;|]/)
-            .map(function (item) {
-                return resolveRoutePoint(item);
-            })
-            .filter(function (coord) {
-                return coord && coord.length >= 2;
-            });
-    }
-
-    function coordsToPolyline(coords) {
-        return coords.map(function (coord) {
-            return coord[0] + ',' + coord[1];
-        }).join(';');
-    }
-
-    function getLngLatFromAmapPoint(point) {
-        if (!point) return null;
-
-        if (typeof point.getLng === 'function' && typeof point.getLat === 'function') {
-            return [
-                Number(point.getLng().toFixed(6)),
-                Number(point.getLat().toFixed(6))
-            ];
-        }
-
-        if (point.lng !== undefined && point.lat !== undefined) {
-            return [
-                Number(Number(point.lng).toFixed(6)),
-                Number(Number(point.lat).toFixed(6))
-            ];
-        }
-
-        return null;
-    }
-
-    function calculateDistanceMeters(coord1, coord2) {
-        if (
-            typeof ol !== 'undefined' &&
-            ol.sphere &&
-            typeof ol.sphere.getDistance === 'function'
-        ) {
-            return ol.sphere.getDistance(coord1, coord2);
-        }
-
-        const dx = coord1[0] - coord2[0];
-        const dy = coord1[1] - coord2[1];
-
-        return Math.sqrt(dx * dx + dy * dy) * 111000;
-    }
-
-    function densifyCoords(coords, maxTotalPoints) {
-        if (!coords || coords.length < 2) return coords || [];
-
-        maxTotalPoints = maxTotalPoints || 900;
-
-        let result = [];
-
-        for (let i = 0; i < coords.length - 1; i++) {
-            const start = coords[i];
-            const end = coords[i + 1];
-
-            const distance = calculateDistanceMeters(start, end);
-
-            let count = Math.max(2, Math.ceil(distance / 800));
-            count = Math.min(count, 10);
-
-            for (let j = 0; j < count; j++) {
-                const t = j / count;
-
-                result.push([
-                    Number((start[0] + (end[0] - start[0]) * t).toFixed(6)),
-                    Number((start[1] + (end[1] - start[1]) * t).toFixed(6))
-                ]);
-            }
-        }
-
-        result.push(coords[coords.length - 1]);
-
-        if (result.length > maxTotalPoints) {
-            const step = Math.ceil(result.length / maxTotalPoints);
-            const sampled = [];
-
-            for (let i = 0; i < result.length; i += step) {
-                sampled.push(result[i]);
-            }
-
-            sampled.push(result[result.length - 1]);
-            result = sampled;
-        }
-
-        return result;
-    }
-
-    function createFallbackRoute(start, end, waypoints) {
-        const points = [start].concat(waypoints || []).concat([end]);
-
-        let coords = [];
-
-        for (let i = 0; i < points.length - 1; i++) {
-            const part = [];
-
-            for (let j = 0; j <= 40; j++) {
-                const t = j / 40;
-
-                part.push([
-                    Number((points[i][0] + (points[i + 1][0] - points[i][0]) * t).toFixed(6)),
-                    Number((points[i][1] + (points[i + 1][1] - points[i][1]) * t).toFixed(6))
-                ]);
-            }
-
-            if (i > 0) part.shift();
-            coords = coords.concat(part);
-        }
-
-        coords[0] = [
-            Number(start[0].toFixed(6)),
-            Number(start[1].toFixed(6))
-        ];
-
-        coords[coords.length - 1] = [
-            Number(end[0].toFixed(6)),
-            Number(end[1].toFixed(6))
-        ];
-
-        let totalDistance = 0;
-
-        for (let i = 0; i < points.length - 1; i++) {
-            totalDistance += calculateDistanceMeters(points[i], points[i + 1]);
-        }
-
-        return {
-            status: '1',
-            info: '高德路线失败，使用兜底路线',
-            route: {
-                paths: [
-                    {
-                        distance: String(Math.round(totalDistance)),
-                        duration: String(Math.round(Math.max(1200, totalDistance / 4))),
-                        steps: [
-                            {
-                                road: '静态兜底路线',
-                                polyline: coordsToPolyline(coords)
-                            }
-                        ]
-                    }
-                ]
-            }
-        };
-    }
-
-    function requestAmapDrivingRoute(start, end, waypoints) {
-        return new Promise(function (resolve) {
-            if (!window.AMap || !AMap.Driving) {
-                console.warn('高德 AMap.Driving 没有加载成功，使用兜底路线。');
-                resolve(createFallbackRoute(start, end, waypoints));
-                return;
-            }
-
-            AMap.plugin('AMap.Driving', function () {
-                const driving = new AMap.Driving({
-                    policy: AMap.DrivingPolicy.LEAST_TIME
-                });
-
-                const origin = new AMap.LngLat(start[0], start[1]);
-                const destination = new AMap.LngLat(end[0], end[1]);
-
-                const options = {};
-
-                if (waypoints && waypoints.length > 0) {
-                    options.waypoints = waypoints.map(function (coord) {
-                        return new AMap.LngLat(coord[0], coord[1]);
-                    });
-                }
-
-                driving.search(origin, destination, options, function (status, result) {
-                    if (
-                        status !== 'complete' ||
-                        !result ||
-                        !result.routes ||
-                        result.routes.length === 0
-                    ) {
-                        console.warn('高德路线规划失败，使用兜底路线：', status, result);
-                        resolve(createFallbackRoute(start, end, waypoints));
-                        return;
-                    }
-
-                    const route = result.routes[0];
-                    let coords = [];
-
-                    route.steps.forEach(function (step) {
-                        if (!step.path) return;
-
-                        step.path.forEach(function (point) {
-                            const coord = getLngLatFromAmapPoint(point);
-
-                            if (coord) coords.push(coord);
-                        });
-                    });
-
-                    if (coords.length < 2) {
-                        resolve(createFallbackRoute(start, end, waypoints));
-                        return;
-                    }
-
-                    coords[0] = [
-                        Number(start[0].toFixed(6)),
-                        Number(start[1].toFixed(6))
-                    ];
-
-                    coords[coords.length - 1] = [
-                        Number(end[0].toFixed(6)),
-                        Number(end[1].toFixed(6))
-                    ];
-
-                    coords = densifyCoords(coords, 900);
-
-                    coords[coords.length - 1] = [
-                        Number(end[0].toFixed(6)),
-                        Number(end[1].toFixed(6))
-                    ];
-
-                    resolve({
-                        status: '1',
-                        info: '高德真实道路路线',
-                        route: {
-                            paths: [
-                                {
-                                    distance: String(route.distance || 0),
-                                    duration: String(route.time || 0),
-                                    steps: [
-                                        {
-                                            road: '高德真实道路路线',
-                                            polyline: coordsToPolyline(coords)
-                                        }
-                                    ]
-                                }
-                            ]
-                        }
-                    });
-                });
-            });
-        });
-    }
-
-    function createAmapRouteResponse(urlText) {
-        const originText =
-            getUrlParam(urlText, 'origin') ||
-            getUrlParam(urlText, 'start') ||
-            getUrlParam(urlText, 'from') ||
-            '';
-
-        const destinationText =
-            getUrlParam(urlText, 'destination') ||
-            getUrlParam(urlText, 'end') ||
-            getUrlParam(urlText, 'to') ||
-            '';
-
-        const start = resolveRoutePoint(originText);
-        const end = resolveRoutePoint(destinationText);
-        const waypoints = parseWaypoints(urlText);
-
-        if (!start || !end) {
-            return Promise.resolve({
-                status: '0',
-                info: '路线起点或终点解析失败，请重新选择景点'
-            });
-        }
-
-        return requestAmapDrivingRoute(start, end, waypoints);
     }
 
     function inferCityByName(name, province, city) {
@@ -10655,7 +8180,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
     window.closeStaticWeatherPanel = function () {
         weatherPanelClosed = true;
-        currentWeatherFeature = null;
         hideWeatherPanel();
     };
 
@@ -10781,20 +8305,20 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
                 <div style="display:flex;align-items:center;justify-content:space-between;padding-right:26px;">
                     <div style="font-size:20px;">${icon}</div>
                     <div style="text-align:right;">
-                        <div style="font-size:17px;font-weight:bold;">${temp}℃</div>
-                        <div style="font-size:11px;">${weatherText}</div>
+                        <div style="font-size:17px;font-weight:bold;">${escapeHtml(temp)}℃</div>
+                        <div style="font-size:11px;">${escapeHtml(weatherText)}</div>
                     </div>
                 </div>
 
                 <div style="margin-top:4px;font-size:11px;opacity:0.95;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                    ${city} · ${name}
+                    ${escapeHtml(city)} · ${escapeHtml(name)}
                 </div>
             </div>
 
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;text-align:center;padding:6px 4px;border-bottom:1px solid rgba(255,255,255,0.2);">
                 <div>
                     <div>💧</div>
-                    <div>${humidity}%</div>
+                    <div>${escapeHtml(humidity)}%</div>
                 </div>
                 <div>
                     <div>🌫️</div>
@@ -10809,7 +8333,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
             <div style="background:rgba(255,255,255,0.94);color:#333;padding:8px 10px;">
                 <div style="display:flex;justify-content:space-between;margin-bottom:5px;">
                     <span>风向风力</span>
-                    <span>${windDirection}风 ${windPower}级</span>
+                    <span>${escapeHtml(windDirection)}风 ${escapeHtml(windPower)}级</span>
                 </div>
 
                 <div style="display:flex;justify-content:space-between;margin-bottom:5px;">
@@ -10842,7 +8366,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         const province = getFeatureProvince(feature);
         const city = inferCityByName(name, province, getFeatureCity(feature));
 
-        currentWeatherFeature = feature;
         weatherPanelClosed = false;
 
         if (!window.AMap || !AMap.Weather) {
@@ -10907,32 +8430,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         return true;
     }
 
-    function bindAmapWeatherClick() {
-        if (typeof map === 'undefined' || !map || window.__amapWeatherStableClickBound) {
-            return;
-        }
-
-        window.__amapWeatherStableClickBound = true;
-
-        map.on('singleclick', function (evt) {
-            let clickedFeature = null;
-
-            map.forEachFeatureAtPixel(evt.pixel, function (feature) {
-                if (isAttractionFeature(feature)) {
-                    clickedFeature = feature;
-                    return true;
-                }
-
-                return false;
-            });
-
-            if (clickedFeature) {
-                setTimeout(function () {
-                    queryAmapWeather(clickedFeature);
-                }, 200);
-            }
-        });
-    }
 
     // 覆盖旧天气函数，防止旧代码自己弹出天气框
     window.loadWeather = function () { return Promise.resolve(null); };
@@ -10943,46 +8440,12 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
     window.startRealTimeUpdate = function () { return null; };
     window.stopRealTimeUpdate = function () { return null; };
 
-    // 拦截原来的后端路线接口，让 GitHub Pages 可以使用高德真实路线
-    window.fetch = function (input, init) {
-        const urlText = typeof input === 'string'
-            ? input
-            : input && input.url
-                ? input.url
-                : '';
-
-        const lowerUrl = urlText.toLowerCase();
-
-        if (lowerUrl.includes('api/route')) {
-            return createAmapRouteResponse(urlText).then(function (data) {
-                return makeJsonResponse(data);
-            });
-        }
-
-        return oldFetch(input, init);
-    };
-
-    // 尝试降低轨迹播放速度
-    window.trackPlaybackSpeed = 0.45;
-    window.trackSpeed = 0.45;
-    window.routeAnimationSpeed = 0.45;
-
     // 默认隐藏天气框
     hideWeatherPanel();
 
     setTimeout(hideWeatherPanel, 500);
     setTimeout(hideWeatherPanel, 1500);
     setTimeout(hideWeatherPanel, 3000);
-
-    //setTimeout(bindAmapWeatherClick, 1000);
-    //setTimeout(bindAmapWeatherClick, 2500);
-    //setTimeout(bindAmapWeatherClick, 4000);
-
-    //setInterval(function () {
-        //if (!currentWeatherFeature || weatherPanelClosed) {
-            //hideWeatherPanel();
-        //}
-    //}, 800);
 })();
 
 // =====================================================
@@ -11162,155 +8625,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
     window.__amapTrafficSummaryPatchInstalled = true;
 
-    function parsePolylineToCoords(polyline) {
-        if (!polyline) {
-            return [];
-        }
-
-        return String(polyline).split(';').map(function (item) {
-            const parts = item.split(',');
-            return [Number(parts[0]), Number(parts[1])];
-        }).filter(function (coord) {
-            return !isNaN(coord[0]) && !isNaN(coord[1]);
-        });
-    }
-
-    function getTrafficStatusFromSpeed(speedKmh) {
-        if (speedKmh >= 45) {
-            return {
-                statusText: '畅通',
-                statusClass: 'smooth',
-                color: '#00c853',
-                congestionIndex: 15
-            };
-        }
-
-        if (speedKmh >= 28) {
-            return {
-                statusText: '缓行',
-                statusClass: 'slow',
-                color: '#ffd600',
-                congestionIndex: 45
-            };
-        }
-
-        if (speedKmh >= 15) {
-            return {
-                statusText: '拥堵',
-                statusClass: 'jam',
-                color: '#ff6d00',
-                congestionIndex: 70
-            };
-        }
-
-        return {
-            statusText: '严重拥堵',
-            statusClass: 'heavy-jam',
-            color: '#d50000',
-            congestionIndex: 90
-        };
-    }
-
-    function buildTrafficSummaryFromPath(path) {
-        if (!path) {
-            return null;
-        }
-
-        const distance = Number(path.distance || 0);
-        const duration = Number(path.duration || 0);
-
-        let speedKmh = 0;
-
-        if (distance > 0 && duration > 0) {
-            speedKmh = distance / duration * 3.6;
-        }
-
-        // 如果高德返回的时长/距离异常，就给一个默认速度
-        if (!speedKmh || !isFinite(speedKmh)) {
-            speedKmh = 35;
-        }
-
-        const traffic = getTrafficStatusFromSpeed(speedKmh);
-
-        return {
-            statusText: traffic.statusText,
-            statusClass: traffic.statusClass,
-            color: traffic.color,
-            averageSpeed: Math.round(speedKmh),
-            congestionIndex: traffic.congestionIndex,
-            distance: distance,
-            duration: duration
-        };
-    }
-
-    function addTrafficSummaryToRouteData(routeData) {
-        if (
-            !routeData ||
-            !routeData.route ||
-            !routeData.route.paths ||
-            !routeData.route.paths.length
-        ) {
-            return routeData;
-        }
-
-        routeData.route.paths.forEach(function (path) {
-            path.trafficSummary = buildTrafficSummaryFromPath(path);
-
-            // 如果以后高德返回了更细的路况字段，可以在这里继续解析
-            // 常见字段可能在 step.tmcs / step.traffic_status / step.tmcs.status 中
-            if (path.steps && path.steps.length) {
-                const allTrafficSegments = [];
-
-                path.steps.forEach(function (step) {
-                    if (Array.isArray(step.tmcs)) {
-                        step.tmcs.forEach(function (tmc) {
-                            allTrafficSegments.push(tmc);
-                        });
-                    }
-
-                    if (step.traffic_status) {
-                        allTrafficSegments.push({
-                            status: step.traffic_status,
-                            polyline: step.polyline || ''
-                        });
-                    }
-                });
-
-                path.trafficSegments = allTrafficSegments;
-            }
-        });
-
-        return routeData;
-    }
-
-    const oldFetch = window.fetch.bind(window);
-
-    window.fetch = function (input, init) {
-        const urlText = typeof input === 'string'
-            ? input
-            : input && input.url
-                ? input.url
-                : '';
-
-        const lowerUrl = urlText.toLowerCase();
-
-        if (lowerUrl.includes('api/route')) {
-            return oldFetch(input, init).then(function (response) {
-                return response.json().then(function (data) {
-                    const newData = addTrafficSummaryToRouteData(data);
-
-                    return new Response(JSON.stringify(newData), {
-                        status: 200,
-                        headers: {
-                            'Content-Type': 'application/json; charset=utf-8'
-                        }
-                    });
-                });
-            });
-        }
-
-        return oldFetch(input, init);
-    };
 
     window.getRouteTrafficText = function (trafficSummary) {
         if (!trafficSummary) {
@@ -11338,45 +8652,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
     window.lastRouteTrafficSummary = null;
 
-    const oldFetch = window.fetch.bind(window);
-
-    window.fetch = function (input, init) {
-        const urlText = typeof input === 'string'
-            ? input
-            : input && input.url
-                ? input.url
-                : '';
-
-        const lowerUrl = urlText.toLowerCase();
-
-        if (lowerUrl.includes('api/route')) {
-            return oldFetch(input, init).then(function (response) {
-                return response.clone().json().then(function (data) {
-                    try {
-                        const path = data.route && data.route.paths && data.route.paths[0];
-
-                        if (path) {
-                            window.lastRouteTrafficSummary = path.trafficSummary || null;
-
-                            setTimeout(function () {
-                                insertTrafficInfoToRouteModal(window.lastRouteTrafficSummary);
-                            }, 500);
-
-                            setTimeout(function () {
-                                insertTrafficInfoToRouteModal(window.lastRouteTrafficSummary);
-                            }, 1200);
-                        }
-                    } catch (e) {
-                        console.warn('自动插入路况信息失败：', e);
-                    }
-
-                    return response;
-                });
-            });
-        }
-
-        return oldFetch(input, init);
-    };
 
     window.insertTrafficInfoToRouteModal = function (trafficSummary) {
         const routeModal = document.getElementById('routeModal');
@@ -11413,10 +8688,10 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
         trafficRow.innerHTML = `
             <span>实时路况</span>
-            <span style="font-weight:bold;color:${trafficSummary.color};">
-                ${trafficSummary.statusText}
-                · ${trafficSummary.averageSpeed} km/h
-                · 拥堵指数 ${trafficSummary.congestionIndex}%
+            <span style="font-weight:bold;color:${displayHexColor(trafficSummary.color)};">
+                ${escapeHtml(trafficSummary.statusText)}
+                · ${escapeHtml(trafficSummary.averageSpeed)} km/h
+                · 拥堵指数 ${escapeHtml(trafficSummary.congestionIndex)}%
             </span>
         `;
     };
@@ -11481,12 +8756,12 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         );
     }
 
-    function parseCoordinateText(text) {
+    function parseCoordinateText(text, exactMatch = false) {
         if (!text) {
             return null;
         }
 
-        text = decodeURIComponent(String(text)).trim();
+        text = (exactMatch ? String(text) : decodeURIComponent(String(text))).trim();
 
         try {
             const jsonValue = JSON.parse(text);
@@ -11503,7 +8778,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
         const match = text.match(/(-?\d+(\.\d+)?)\s*,\s*(-?\d+(\.\d+)?)/);
 
-        if (match) {
+        if (match && (!exactMatch || match[0] === text)) {
             const lon = Number(match[1]);
             const lat = Number(match[3]);
 
@@ -11515,12 +8790,12 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         return null;
     }
 
-    function findAttractionCoordinateByName(nameText) {
+    function findAttractionCoordinateByName(nameText, exactMatch = false) {
         if (!nameText || typeof attractionsSource === 'undefined' || !attractionsSource) {
             return null;
         }
 
-        const keyword = decodeURIComponent(String(nameText)).trim();
+        const keyword = (exactMatch ? String(nameText) : decodeURIComponent(String(nameText))).trim();
 
         if (!keyword) {
             return null;
@@ -11532,7 +8807,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
             return getFeatureName(feature) === keyword;
         });
 
-        if (!foundFeature) {
+        if (!foundFeature && !exactMatch) {
             foundFeature = features.find(function (feature) {
                 const name = getFeatureName(feature);
                 return name && (name.includes(keyword) || keyword.includes(name));
@@ -11547,8 +8822,8 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         return null;
     }
 
-    function resolveRoutePoint(text) {
-        return parseCoordinateText(text) || findAttractionCoordinateByName(text);
+    function resolveRoutePoint(text, exactMatch = false) {
+        return parseCoordinateText(text, exactMatch) || findAttractionCoordinateByName(text, exactMatch);
     }
 
     function parseWaypoints(urlText) {
@@ -11572,26 +8847,19 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
             });
     }
 
-    function getLngLatFromAmapPoint(point) {
-        if (!point) {
-            return null;
-        }
+    function getPathCoords(path) {
+        const points = typeof path === 'string' ? path.split(';').map(point => point.split(',')) : path;
+        if (!Array.isArray(points)) return [];
 
-        if (typeof point.getLng === 'function' && typeof point.getLat === 'function') {
-            return [
-                Number(point.getLng().toFixed(6)),
-                Number(point.getLat().toFixed(6))
-            ];
-        }
-
-        if (point.lng !== undefined && point.lat !== undefined) {
-            return [
-                Number(Number(point.lng).toFixed(6)),
-                Number(Number(point.lat).toFixed(6))
-            ];
-        }
-
-        return null;
+        return points.flatMap(point => {
+            if (!point) return [];
+            const [lng, lat] = Array.isArray(point) ? point : [point.getLng?.() ?? point.lng, point.getLat?.() ?? point.lat];
+            if (lng == null || lat == null || String(lng).trim() === '' || String(lat).trim() === '') return [];
+            const lon = Number(lng);
+            const latitude = Number(lat);
+            if (!Number.isFinite(lon) || !Number.isFinite(latitude) || Math.abs(lon) > 180 || Math.abs(latitude) > 90) return [];
+            return [[lon, latitude]];
+        });
     }
 
     function coordsToPolyline(coords) {
@@ -11600,239 +8868,65 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         }).join(';');
     }
 
-    function parsePolyline(polyline) {
-        if (!polyline) {
-            return [];
-        }
-
-        return String(polyline)
-            .split(';')
-            .map(function (item) {
-                const parts = item.split(',');
-                return [Number(parts[0]), Number(parts[1])];
-            })
-            .filter(function (coord) {
-                return !isNaN(coord[0]) && !isNaN(coord[1]);
-            });
-    }
-
-    function calculateDistanceMeters(coord1, coord2) {
-        if (
-            typeof ol !== 'undefined' &&
-            ol.sphere &&
-            typeof ol.sphere.getDistance === 'function'
-        ) {
-            return ol.sphere.getDistance(coord1, coord2);
-        }
-
-        const dx = coord1[0] - coord2[0];
-        const dy = coord1[1] - coord2[1];
-
-        return Math.sqrt(dx * dx + dy * dy) * 111000;
-    }
-
     function getTrafficStyle(statusText) {
-        if (!statusText) {
-            statusText = '畅通';
+        const status = String(statusText || '').toLowerCase();
+
+        if (status.includes('严重') || status.includes('重度') || status === 'severely congested') {
+            return { text: '严重拥堵', color: '#d50000', className: 'heavy-jam' };
         }
-
-        statusText = String(statusText);
-
-        if (statusText.includes('严重') || statusText.includes('重度')) {
-            return {
-                text: '严重拥堵',
-                color: '#d50000',
-                className: 'heavy-jam'
-            };
+        if (status.includes('堵') || status === 'congested') {
+            return { text: '拥堵', color: '#ff6d00', className: 'jam' };
         }
-
-        if (statusText.includes('拥堵') || statusText.includes('堵')) {
-            return {
-                text: '拥堵',
-                color: '#ff6d00',
-                className: 'jam'
-            };
+        if (status.includes('缓') || status.includes('慢') || status === 'slow') {
+            return { text: '缓行', color: '#ffd600', className: 'slow' };
         }
-
-        if (statusText.includes('缓') || statusText.includes('慢')) {
-            return {
-                text: '缓行',
-                color: '#ffd600',
-                className: 'slow'
-            };
+        if (status === '畅通' || status === 'smooth') {
+            return { text: '畅通', color: '#00c853', className: 'smooth' };
         }
-
-        return {
-            text: '畅通',
-            color: '#00c853',
-            className: 'smooth'
-        };
-    }
-
-    function inferTrafficStatus(step, index, totalSteps) {
-        const road = step.road || step.name || '';
-        const instruction = step.instruction || '';
-
-        const distance = Number(step.distance || 0);
-        const time = Number(step.time || step.duration || 0);
-
-        let speedKmh = 35;
-
-        if (distance > 0 && time > 0) {
-            speedKmh = distance / time * 3.6;
-        }
-
-        // 高速、快速路一般更畅通
-        if (
-            road.includes('高速') ||
-            road.includes('快速') ||
-            road.includes('环线') ||
-            road.includes('高架')
-        ) {
-            if (speedKmh >= 35) {
-                return '畅通';
-            }
-
-            if (speedKmh >= 25) {
-                return '缓行';
-            }
-
-            return '拥堵';
-        }
-
-        // 起步和到达附近更容易拥堵
-        if (index <= 1 || index >= totalSteps - 2) {
-            if (speedKmh >= 28) {
-                return '缓行';
-            }
-
-            if (speedKmh >= 18) {
-                return '拥堵';
-            }
-
-            return '严重拥堵';
-        }
-
-        // 有转向、路口、进入街道的地方更可能慢
-        if (
-            instruction.includes('左转') ||
-            instruction.includes('右转') ||
-            instruction.includes('掉头') ||
-            instruction.includes('路口') ||
-            instruction.includes('进入')
-        ) {
-            if (speedKmh >= 30) {
-                return '缓行';
-            }
-
-            return '拥堵';
-        }
-
-        if (speedKmh >= 45) {
-            return '畅通';
-        }
-
-        if (speedKmh >= 28) {
-            return '缓行';
-        }
-
-        if (speedKmh >= 15) {
-            return '拥堵';
-        }
-
-        return '严重拥堵';
+        return { text: '未知', color: '#757575', className: 'unknown' };
     }
 
     function getStepCoords(step) {
-        const coords = [];
-
-        if (step.path && step.path.length) {
-            step.path.forEach(function (point) {
-                const coord = getLngLatFromAmapPoint(point);
-                if (coord) {
-                    coords.push(coord);
-                }
-            });
-        }
-
-        if (coords.length === 0 && step.polyline) {
-            return parsePolyline(step.polyline);
-        }
-
-        return coords;
+        const coords = getPathCoords(step.path);
+        return coords.length >= 2 ? coords : getPathCoords(step.polyline);
     }
 
-    function extractTrafficSegmentsFromStep(step, stepIndex, totalSteps) {
-        const segments = [];
+    function extractTrafficSegmentsFromStep(step) {
+        const road = step.road || '';
+        const instruction = step.instruction || '';
+        const sections = Array.isArray(step.tmcs) ? step.tmcs : [];
+        const segments = sections.flatMap(section => {
+            const coords = getStepCoords(section);
+            if (coords.length < 2) return [];
+            const traffic = getTrafficStyle(section.status || section.statusText || section.traffic_status);
+            return [{ coords, trafficText: traffic.text, trafficColor: traffic.color, trafficClass: traffic.className, road: section.road || road, instruction }];
+        });
+        if (segments.length > 0) return segments;
 
-        // 情况一：高德返回了 tmcs，优先使用真实分段路况
-        if (Array.isArray(step.tmcs) && step.tmcs.length > 0) {
-            step.tmcs.forEach(function (tmc) {
-                const coords = parsePolyline(tmc.polyline || tmc.path || '');
+        const coords = getStepCoords(step);
+        if (coords.length < 2) return [];
 
-                if (coords.length >= 2) {
-                    const traffic = getTrafficStyle(tmc.status || tmc.statusText || tmc.traffic_status || '');
-
-                    segments.push({
-                        coords: coords,
-                        trafficText: traffic.text,
-                        trafficColor: traffic.color,
-                        trafficClass: traffic.className,
-                        road: tmc.road || step.road || '',
-                        instruction: step.instruction || ''
-                    });
-                }
-            });
-
-            if (segments.length > 0) {
-                return segments;
-            }
-        }
-
-        // 情况二：没有 tmcs，就按 step 推断该路段路况
-        const stepCoords = getStepCoords(step);
-
-        if (stepCoords.length >= 2) {
-            const statusText = step.traffic_status || step.trafficStatus || inferTrafficStatus(step, stepIndex, totalSteps);
-            const traffic = getTrafficStyle(statusText);
-
-            segments.push({
-                coords: stepCoords,
-                trafficText: traffic.text,
-                trafficColor: traffic.color,
-                trafficClass: traffic.className,
-                road: step.road || '',
-                instruction: step.instruction || ''
-            });
-        }
-
-        return segments;
+        // 没有独立路况坐标时，保留导航步骤的真实道路坐标。
+        const traffic = getTrafficStyle(step.traffic_status || step.trafficStatus || (sections.length === 1 ? sections[0].status : ''));
+        return [{ coords, trafficText: traffic.text, trafficColor: traffic.color, trafficClass: traffic.className, road, instruction }];
     }
 
-    function buildRouteResponseFromAmap(start, end, waypoints, amapResult) {
-        const route = amapResult.routes[0];
-        const steps = route.steps || [];
-
+    function buildRouteResponseFromAmap(route) {
+        const steps = route.steps?.length ? route.steps : [route];
         const allCoords = [];
         const trafficSegments = [];
         const instructionSteps = [];
 
         steps.forEach(function (step, index) {
-            const stepCoords = getStepCoords(step);
+            const stepSegments = extractTrafficSegmentsFromStep(step);
+            const pathCoords = getStepCoords(step);
+            const coords = pathCoords.length >= 2 ? pathCoords : stepSegments.flatMap(segment => segment.coords);
+            allCoords.push(...coords);
+            trafficSegments.push(...stepSegments);
 
-            stepCoords.forEach(function (coord) {
-                allCoords.push(coord);
-            });
-
-            const stepSegments = extractTrafficSegmentsFromStep(step, index, steps.length);
-
-            stepSegments.forEach(function (segment) {
-                trafficSegments.push(segment);
-            });
-
-            const startCoord = stepCoords[0] || null;
-            const endCoord = stepCoords[stepCoords.length - 1] || null;
-
+            const reportedTraffic = ['严重拥堵', '拥堵', '缓行', '畅通']
+                .map(status => stepSegments.find(segment => segment.trafficText === status))
+                .find(Boolean);
             instructionSteps.push({
                 index: index + 1,
                 instruction: step.instruction || step.road || '继续前行',
@@ -11841,69 +8935,40 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
                 assistantAction: step.assistant_action || step.assistantAction || '',
                 distance: Number(step.distance || 0),
                 duration: Number(step.time || step.duration || 0),
-                startCoord: startCoord,
-                endCoord: endCoord,
-                trafficText: stepSegments[0] ? stepSegments[0].trafficText : '畅通',
-                trafficColor: stepSegments[0] ? stepSegments[0].trafficColor : '#00c853'
+                startCoord: coords[0] || null,
+                endCoord: coords[coords.length - 1] || null,
+                trafficText: reportedTraffic?.trafficText || '未知',
+                trafficColor: reportedTraffic?.trafficColor || '#757575'
             });
         });
 
-        if (allCoords.length < 2) {
-            return createFallbackRoute(start, end, waypoints);
+        if (allCoords.length < 2 || !allCoords.some(coord => coord[0] !== allCoords[0][0] || coord[1] !== allCoords[0][1])) {
+            throw new Error('高德未返回可绘制的道路坐标');
         }
 
-        allCoords[0] = [
-            Number(start[0].toFixed(6)),
-            Number(start[1].toFixed(6))
-        ];
-
-        allCoords[allCoords.length - 1] = [
-            Number(end[0].toFixed(6)),
-            Number(end[1].toFixed(6))
-        ];
-
-        if (trafficSegments.length > 0) {
-            trafficSegments[0].coords[0] = [
-                Number(start[0].toFixed(6)),
-                Number(start[1].toFixed(6))
-            ];
-
-            trafficSegments[trafficSegments.length - 1].coords[
-                trafficSegments[trafficSegments.length - 1].coords.length - 1
-            ] = [
-                Number(end[0].toFixed(6)),
-                Number(end[1].toFixed(6))
-            ];
-        }
-
-        const trafficSummary = buildTrafficSummary(trafficSegments, route.distance || 0, route.time || 0);
-
-        const result = {
+        const duration = route.time || route.duration || 0;
+        const trafficSummary = buildTrafficSummary(trafficSegments, route.distance || 0, duration);
+        return {
             status: '1',
             info: '高德真实道路路线：分段路况版',
             route: {
-                paths: [
-                    {
-                        distance: String(route.distance || 0),
-                        duration: String(route.time || 0),
-                        trafficSummary: trafficSummary,
-                        trafficSegments: trafficSegments,
-                        instructionSteps: instructionSteps,
-                        steps: [
-                            {
-                                road: '高德真实道路路线',
-                                instruction: '高德真实道路路线',
-                                polyline: coordsToPolyline(allCoords),
-                                trafficSegments: trafficSegments,
-                                instructionSteps: instructionSteps
-                            }
-                        ]
-                    }
-                ]
+                paths: [{
+                    distance: String(route.distance || 0),
+                    duration: String(duration),
+                    trafficSummary,
+                    trafficSegments,
+                    instructionSteps,
+                    steps: [{
+                        road: '高德真实道路路线',
+                        instruction: '高德真实道路路线',
+                        polyline: coordsToPolyline(allCoords),
+                        traffic_status: 0,
+                        trafficSegments,
+                        instructionSteps
+                    }]
+                }]
             }
         };
-
-        return result;
     }
 
     function buildTrafficSummary(segments, distance, duration) {
@@ -11911,7 +8976,8 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         '畅通': 0,
         '缓行': 0,
         '拥堵': 0,
-        '严重拥堵': 0
+        '严重拥堵': 0,
+        '未知': 0
     };
 
     segments.forEach(function (segment) {
@@ -11920,8 +8986,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         }
     });
 
-    const total = Math.max(segments.length, 1);
-
     const smoothCount = countMap['畅通'];
     const slowCount = countMap['缓行'];
     const jamCount = countMap['拥堵'];
@@ -11929,6 +8993,9 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
     const abnormalCount = slowCount + jamCount + heavyJamCount;
     const jamLikeCount = jamCount + heavyJamCount;
+    const unknownCount = countMap['未知'];
+    const knownCount = smoothCount + abnormalCount;
+    const total = Math.max(knownCount, 1);
 
     const abnormalRatio = abnormalCount / total;
     const jamRatio = jamLikeCount / total;
@@ -11936,7 +9003,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
     // 只有大面积拥堵时，整体路况才显示拥堵
     // 少量缓行/拥堵不影响整体判断，仍显示畅通
-    let mainStatus = '畅通';
+    let mainStatus = knownCount ? '畅通' : '未知';
 
     if (heavyJamRatio >= 0.6) {
         mainStatus = '严重拥堵';
@@ -11967,167 +9034,112 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
     return {
         statusText: mainStatus,
         color: style.color,
-        averageSpeed: Math.round(speedKmh || 35),
-        congestionIndex: congestionIndex,
+        averageSpeed: Math.round(speedKmh),
+        congestionIndex: knownCount ? congestionIndex : null,
         segmentCount: segments.length,
         smoothCount: smoothCount,
         slowCount: slowCount,
         jamCount: jamCount,
-        heavyJamCount: heavyJamCount
+        heavyJamCount: heavyJamCount,
+        unknownCount: unknownCount
     };
 }
 
-    function createFallbackRoute(start, end, waypoints) {
-        const points = [start].concat(waypoints || []).concat([end]);
-
-        let coords = [];
-
-        for (let i = 0; i < points.length - 1; i++) {
-            const part = [];
-
-            for (let j = 0; j <= 40; j++) {
-                const t = j / 40;
-
-                part.push([
-                    Number((points[i][0] + (points[i + 1][0] - points[i][0]) * t).toFixed(6)),
-                    Number((points[i][1] + (points[i + 1][1] - points[i][1]) * t).toFixed(6))
-                ]);
-            }
-
-            if (i > 0) {
-                part.shift();
-            }
-
-            coords = coords.concat(part);
-        }
-
-        const segmentList = [];
-
-        for (let i = 0; i < points.length - 1; i++) {
-            const style = getTrafficStyle(i === 0 ? '缓行' : '畅通');
-
-            segmentList.push({
-                coords: [points[i], points[i + 1]],
-                trafficText: style.text,
-                trafficColor: style.color,
-                trafficClass: style.className,
-                road: '兜底路线',
-                instruction: '继续前行'
-            });
-        }
-
-        coords[0] = [
-            Number(start[0].toFixed(6)),
-            Number(start[1].toFixed(6))
-        ];
-
-        coords[coords.length - 1] = [
-            Number(end[0].toFixed(6)),
-            Number(end[1].toFixed(6))
-        ];
-
-        let totalDistance = 0;
-
-        for (let i = 0; i < points.length - 1; i++) {
-            totalDistance += calculateDistanceMeters(points[i], points[i + 1]);
-        }
-
-        return {
-            status: '1',
-            info: '高德路线失败，使用兜底路线',
-            route: {
-                paths: [
-                    {
-                        distance: String(Math.round(totalDistance)),
-                        duration: String(Math.round(Math.max(1200, totalDistance / 4))),
-                        trafficSummary: buildTrafficSummary(segmentList, totalDistance, Math.max(1200, totalDistance / 4)),
-                        trafficSegments: segmentList,
-                        instructionSteps: [],
-                        steps: [
-                            {
-                                road: '静态兜底路线',
-                                instruction: '静态兜底路线',
-                                polyline: coordsToPolyline(coords),
-                                trafficSegments: segmentList,
-                                instructionSteps: []
-                            }
-                        ]
-                    }
-                ]
-            }
-        };
-    }
-
     function requestAmapDrivingRouteWithTraffic(start, end, waypoints) {
-        return new Promise(function (resolve) {
-            if (!window.AMap || !AMap.Driving) {
-                console.warn('高德 AMap.Driving 未加载，使用兜底路线。');
-                resolve(createFallbackRoute(start, end, waypoints));
+        return new Promise(function (resolve, reject) {
+            if (!window.AMap || typeof AMap.plugin !== 'function') {
+                reject(new Error('高德地图 SDK 未加载'));
                 return;
             }
 
-            AMap.plugin('AMap.Driving', function () {
-                const driving = new AMap.Driving({
-                    policy: AMap.DrivingPolicy.LEAST_TIME,
-                    showTraffic: true,
-                    extensions: 'all'
-                });
+            const timeout = setTimeout(() => reject(new Error('高德地图 SDK 路线请求超时')), 12000);
+            function fail(error) {
+                clearTimeout(timeout);
+                reject(error);
+            }
 
-                const origin = new AMap.LngLat(start[0], start[1]);
-                const destination = new AMap.LngLat(end[0], end[1]);
+            try {
+                AMap.plugin('AMap.Driving', function () {
+                    try {
+                        if (typeof AMap.Driving !== 'function') throw new Error('高德驾车插件未加载');
+                        const driving = new AMap.Driving({
+                            policy: AMap.DrivingPolicy.LEAST_TIME,
+                            showTraffic: true,
+                            extensions: 'all'
+                        });
+                        const origin = new AMap.LngLat(start[0], start[1]);
+                        const destination = new AMap.LngLat(end[0], end[1]);
+                        const options = { waypoints: waypoints.map(coord => new AMap.LngLat(coord[0], coord[1])) };
 
-                const options = {};
-
-                if (waypoints && waypoints.length > 0) {
-                    options.waypoints = waypoints.map(function (coord) {
-                        return new AMap.LngLat(coord[0], coord[1]);
-                    });
-                }
-
-                driving.search(origin, destination, options, function (status, result) {
-                    if (
-                        status !== 'complete' ||
-                        !result ||
-                        !result.routes ||
-                        result.routes.length === 0
-                    ) {
-                        console.warn('高德路线规划失败，使用兜底路线：', status, result);
-                        resolve(createFallbackRoute(start, end, waypoints));
-                        return;
+                        driving.search(origin, destination, options, function (status, result) {
+                            clearTimeout(timeout);
+                            if (status !== 'complete' || !result?.routes?.length) {
+                                const detail = typeof result === 'string' ? result : result?.info || status;
+                                reject(new Error('高德驾车服务未返回路线（' + detail + '）'));
+                                return;
+                            }
+                            resolve(result.routes[0]);
+                        });
+                    } catch (error) {
+                        fail(error);
                     }
-
-                    const routeData = buildRouteResponseFromAmap(start, end, waypoints, result);
-                    resolve(routeData);
                 });
-            });
+            } catch (error) {
+                fail(error);
+            }
         });
     }
 
-    function createAmapTrafficRouteResponse(urlText) {
-        const originText =
-            getUrlParam(urlText, 'origin') ||
-            getUrlParam(urlText, 'start') ||
-            getUrlParam(urlText, 'from') ||
-            '';
-
-        const destinationText =
-            getUrlParam(urlText, 'destination') ||
-            getUrlParam(urlText, 'end') ||
-            getUrlParam(urlText, 'to') ||
-            '';
-
-        const start = resolveRoutePoint(originText);
-        const end = resolveRoutePoint(destinationText);
-        const waypoints = parseWaypoints(urlText);
-
-        if (!start || !end) {
-            return Promise.resolve({
-                status: '0',
-                info: '路线起点或终点解析失败，请重新选择景点'
-            });
+    async function createAmapTrafficRouteResponse(urlText) {
+        const originText = getUrlParam(urlText, 'origin') || getUrlParam(urlText, 'start') || getUrlParam(urlText, 'from');
+        const destinationText = getUrlParam(urlText, 'destination') || getUrlParam(urlText, 'end') || getUrlParam(urlText, 'to');
+        if (!originText || !destinationText) {
+            return { status: '0', info: '请选择路线起点和终点' };
         }
 
-        return requestAmapDrivingRouteWithTraffic(start, end, waypoints);
+        const start = resolveRoutePoint(originText, true);
+        const end = resolveRoutePoint(destinationText);
+        const waypoints = parseWaypoints(urlText);
+        let sdkFailure = '';
+        let sdkResult;
+        if (start && end) {
+            try {
+                const route = await requestAmapDrivingRouteWithTraffic(start, end, waypoints);
+                sdkResult = buildRouteResponseFromAmap(route);
+                const traffic = sdkResult.route.paths[0].trafficSummary;
+                if (traffic.unknownCount < traffic.segmentCount) return sdkResult;
+            } catch (error) {
+                sdkFailure = error.message;
+            }
+        }
+
+        const params = new URLSearchParams({
+            origin: start ? start.join(',') : originText,
+            destination: end ? end.join(',') : destinationText,
+            strategy: getUrlParam(urlText, 'strategy') === 'best' ? '2' : getUrlParam(urlText, 'strategy') || '2',
+            traffic: '1'
+        });
+        if (waypoints.length) params.set('waypoints', coordsToPolyline(waypoints));
+
+        try {
+            const response = await originalFetch('/api/route?' + params);
+            const contentType = response.headers.get('content-type') || '';
+            if (!contentType.includes('application/json')) {
+                throw new Error('当前页面没有可用的路线后端（HTTP ' + response.status + '）');
+            }
+            const data = await response.json();
+            if (!response.ok || String(data.status) !== '1' || !data.route?.paths?.length) {
+                const detail = data.error || data.info || 'HTTP ' + response.status;
+                throw new Error('路线后端未返回道路路径（' + detail + '）');
+            }
+            const backendResult = buildRouteResponseFromAmap(data.route.paths[0]);
+            const traffic = backendResult.route.paths[0].trafficSummary;
+            return sdkResult && traffic.unknownCount === traffic.segmentCount ? sdkResult : backendResult;
+        } catch (error) {
+            if (sdkResult) return sdkResult;
+            const detail = [sdkFailure, error.message].filter(Boolean).join('；');
+            return { status: '0', info: '路线规划失败：' + detail };
+        }
     }
 
     function ensureTrafficRouteLayer() {
@@ -12206,7 +9218,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
         const path = routeData.route.paths[0];
         const segments = path.trafficSegments || [];
-        const instructions = path.instructionSteps || [];
 
         segments.forEach(function (segment) {
             if (!segment.coords || segment.coords.length < 2) {
@@ -12290,7 +9301,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
                         ${summary.statusText}
                     </span>
                     <span style="font-weight:normal;color:#666;">
-                        （畅通 ${summary.smoothCount} 段，缓行 ${summary.slowCount} 段，拥堵 ${summary.jamCount} 段，严重拥堵 ${summary.heavyJamCount} 段）
+                        （畅通 ${summary.smoothCount} 段，缓行 ${summary.slowCount} 段，拥堵 ${summary.jamCount} 段，严重拥堵 ${summary.heavyJamCount} 段，未知 ${summary.unknownCount} 段）
                     </span>
                 </div>
             `;
@@ -12302,37 +9313,38 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
                 <span><i style="display:inline-block;width:18px;height:5px;background:#ffd600;"></i> 缓行</span>
                 <span><i style="display:inline-block;width:18px;height:5px;background:#ff6d00;"></i> 拥堵</span>
                 <span><i style="display:inline-block;width:18px;height:5px;background:#d50000;"></i> 严重拥堵</span>
+                <span><i style="display:inline-block;width:18px;height:5px;background:#757575;"></i> 未知</span>
             </div>
         `;
 
-                const abnormalInstructions = instructions.filter(function (item) {
-            return item.trafficText && item.trafficText !== '畅通';
+        const abnormalInstructions = instructions.filter(function (item) {
+            return ['缓行', '拥堵', '严重拥堵'].includes(item.trafficText);
         });
 
-        if (abnormalInstructions.length > 0) {
-            html += `<div style="font-weight:bold;margin-bottom:6px;">异常路况路段</div>`;
+        const displayedInstructions = abnormalInstructions.length ? abnormalInstructions : instructions;
+        if (displayedInstructions.length > 0) {
+            const title = abnormalInstructions.length ? '异常路况路段' : '路线说明';
+            html += `<div style="font-weight:bold;margin-bottom:6px;">${title}</div>`;
 
-            abnormalInstructions.slice(0, 12).forEach(function (item) {
+            displayedInstructions.slice(0, 12).forEach(function (item) {
                 html += `
                     <div style="border-top:1px dashed #ddd;padding:6px 0;">
                         <span style="display:inline-block;width:20px;height:20px;line-height:20px;text-align:center;border-radius:50%;background:${item.trafficColor};color:#fff;font-size:12px;margin-right:6px;">
-                            !
+                            ${abnormalInstructions.length ? '!' : item.index}
                         </span>
-                        <span>${item.instruction}</span>
+                        <span>${escapeHtml(item.instruction)}${item.distance ? ` · ${item.distance} 米` : ''}</span>
                         <span style="float:right;color:${item.trafficColor};font-weight:bold;">${item.trafficText}</span>
                     </div>
                 `;
             });
 
-            if (abnormalInstructions.length > 12) {
+            if (displayedInstructions.length > 12) {
                 html += `
                     <div style="font-size:12px;color:#888;margin-top:5px;">
-                        仅显示前 12 个异常路段，共 ${abnormalInstructions.length} 个异常路段。
+                        仅显示前 12 步，共 ${displayedInstructions.length} 步。
                     </div>
                 `;
             }
-        } else {
-            html += `<div style="color:#00a854;font-weight:bold;">全程整体畅通，暂无需要特别提示的异常路段。</div>`;
         }
 
         panel.innerHTML = html;
@@ -12349,16 +9361,16 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         const lowerUrl = urlText.toLowerCase();
 
         if (lowerUrl.includes('api/route')) {
+            const version = ++routeRenderVersion;
             return createAmapTrafficRouteResponse(urlText).then(function (routeData) {
-                setTimeout(function () {
+                if (version !== routeRenderVersion || routeData.status !== '1') return makeJsonResponse(routeData);
+                function render() {
+                    if (version !== routeRenderVersion) return;
                     drawTrafficRoute(routeData);
                     insertRouteInstructionPanel(routeData);
-                }, 500);
-
-                setTimeout(function () {
-                    drawTrafficRoute(routeData);
-                    insertRouteInstructionPanel(routeData);
-                }, 1200);
+                }
+                setTimeout(render, 500);
+                setTimeout(render, 1200);
 
                 return makeJsonResponse(routeData);
             });
@@ -12368,6 +9380,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
     };
 
     window.clearAmapTrafficRoute = function () {
+        routeRenderVersion++;
         if (trafficRouteSource) {
             trafficRouteSource.clear();
         }
@@ -12599,20 +9612,20 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
                 <div style="display:flex;align-items:center;justify-content:space-between;padding-right:26px;">
                     <div style="font-size:20px;">${getIcon(weather)}</div>
                     <div style="text-align:right;">
-                        <div style="font-size:17px;font-weight:bold;">${temp}℃</div>
-                        <div style="font-size:11px;">${weather}</div>
+                        <div style="font-size:17px;font-weight:bold;">${escapeHtml(temp)}℃</div>
+                        <div style="font-size:11px;">${escapeHtml(weather)}</div>
                     </div>
                 </div>
 
                 <div style="margin-top:4px;font-size:11px;opacity:0.95;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                    ${city} · ${name}
+                    ${escapeHtml(city)} · ${escapeHtml(name)}
                 </div>
             </div>
 
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;text-align:center;padding:6px 4px;border-bottom:1px solid rgba(255,255,255,0.2);">
                 <div>
                     <div>💧</div>
-                    <div>${humidity}%</div>
+                    <div>${escapeHtml(humidity)}%</div>
                 </div>
                 <div>
                     <div>🌫️</div>
@@ -12627,7 +9640,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
             <div style="background:rgba(255,255,255,0.94);color:#333;padding:8px 10px;">
                 <div style="display:flex;justify-content:space-between;margin-bottom:5px;">
                     <span>风向风力</span>
-                    <span>${windDirection}风 ${windPower}级</span>
+                    <span>${escapeHtml(windDirection)}风 ${escapeHtml(windPower)}级</span>
                 </div>
 
                 <div style="display:flex;justify-content:space-between;margin-bottom:5px;">
@@ -12843,6 +9856,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         // 景点查询允许
         if (
             onclickText.includes('queryAttraction') ||
+            target.closest('[data-attraction-action="query"]') ||
             target.closest('#attractionsMenu') ||
             nearbyText.includes('景点查询')
         ) {
@@ -13059,16 +10073,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         }
     }, true);
 
-    // 兼容：如果用户点了“清除要素”，也一起清除缓冲区
-    const oldClearFeatures = window.clearFeatures;
-
-    window.clearFeatures = function () {
-        if (typeof oldClearFeatures === 'function') {
-            oldClearFeatures.apply(this, arguments);
-        }
-
-        clearBufferAnalysisFeatures();
-    };
 })();
 
 // =====================================================
@@ -13100,9 +10104,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
             trackMarkerSource.clear();
         }
 
-        if (typeof currentTrackPoints !== 'undefined') {
-            currentTrackPoints = [];
-        }
 
         // 防止路线规划的彩色路况线残留
         if (typeof window.clearAmapTrafficRoute === 'function') {
@@ -13405,26 +10406,8 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
                     return;
                 }
 
-                currentTrackPoints = routeCoords;
 
-                const lineFeature = new ol.Feature({
-                    geometry: new ol.geom.LineString(routeCoords)
-                });
-
-                lineFeature.setProperties({
-                    type: 'simulated_track',
-                    name: '模拟轨迹'
-                });
-
-                lineFeature.setStyle(new ol.style.Style({
-                    stroke: new ol.style.Stroke({
-                        color: '#e91e63',
-                        width: 4,
-                        lineDash: [10, 6]
-                    })
-                }));
-
-                trackSource.addFeature(lineFeature);
+                trackSource.addFeature(createSimulatedTrackFeature(routeCoords));
 
                 addTrackPointMarker(originCoord, '起', '#4CAF50');
 
@@ -13475,209 +10458,12 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
             });
     };
 
-    // 覆盖播放函数：速度变慢，按轨迹点顺序播放
-    window.playTrackAnimation = function (points) {
-        if (!points || points.length < 2) {
-            alert('轨迹点不足');
-            return;
-        }
-
-        if (trackAnimation) {
-            cancelAnimationFrame(trackAnimation);
-            trackAnimation = null;
-        }
-
-        trackMarkerSource.clear();
-
-        let currentIndex = 0;
-        let progress = 0;
-
-        // 数值越小越慢
-        const speed = 0.08;
-
-        function animate() {
-            if (currentIndex >= points.length - 1) {
-                return;
-            }
-
-            const startPoint = points[currentIndex];
-            const endPoint = points[currentIndex + 1];
-
-            progress += speed;
-
-            if (progress >= 1) {
-                progress = 0;
-                currentIndex++;
-
-                if (currentIndex >= points.length - 1) {
-                    const endMarker = new ol.Feature({
-                        geometry: new ol.geom.Point(points[points.length - 1])
-                    });
-
-                    endMarker.setStyle(new ol.style.Style({
-                        image: new ol.style.Circle({
-                            radius: 10,
-                            fill: new ol.style.Fill({
-                                color: '#F44336'
-                            }),
-                            stroke: new ol.style.Stroke({
-                                color: '#ffffff',
-                                width: 3
-                            })
-                        }),
-                        text: new ol.style.Text({
-                            text: '终',
-                            font: 'bold 12px Microsoft YaHei',
-                            fill: new ol.style.Fill({
-                                color: '#ffffff'
-                            })
-                        })
-                    }));
-
-                    trackMarkerSource.clear();
-                    trackMarkerSource.addFeature(endMarker);
-                    return;
-                }
-            }
-
-            const currentX = startPoint[0] + (endPoint[0] - startPoint[0]) * progress;
-            const currentY = startPoint[1] + (endPoint[1] - startPoint[1]) * progress;
-
-            trackMarkerSource.clear();
-
-            const markerFeature = new ol.Feature({
-                geometry: new ol.geom.Point([currentX, currentY])
-            });
-
-            markerFeature.setStyle(new ol.style.Style({
-                image: new ol.style.Circle({
-                    radius: 9,
-                    fill: new ol.style.Fill({
-                        color: '#e91e63'
-                    }),
-                    stroke: new ol.style.Stroke({
-                        color: '#ffffff',
-                        width: 3
-                    })
-                })
-            }));
-
-            trackMarkerSource.addFeature(markerFeature);
-
-            trackAnimation = requestAnimationFrame(animate);
-        }
-
-        animate();
-    };
 })();
 
-// =====================================================
-// 播放轨迹移动图标优化版
-// 作用：
-// 1. 把播放轨迹的移动点换成蓝色坐标定位图标
-// 2. 播放速度比之前更快一些
-// =====================================================
-(function () {
-    if (window.__trackMovingIconPatchInstalled) {
-        return;
-    }
-
-    window.__trackMovingIconPatchInstalled = true;
-
-    function createMovingLocationIcon() {
-        const svg = `
-            <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 64 64">
-                <path d="M32 4C20.4 4 11 13.4 11 25c0 16.5 21 35 21 35s21-18.5 21-35C53 13.4 43.6 4 32 4z"
-                      fill="#1976D2"
-                      stroke="#ffffff"
-                      stroke-width="4"/>
-                <circle cx="32" cy="25" r="8"
-                        fill="#ffffff"/>
-                <circle cx="32" cy="25" r="4"
-                        fill="#1976D2"/>
-            </svg>
-        `;
-
-        return new ol.style.Style({
-            image: new ol.style.Icon({
-                src: 'data:image/svg+xml;utf8,' + encodeURIComponent(svg),
-                scale: 1,
-                anchor: [0.5, 1]
-            })
-        });
-    }
-
-    window.playTrackAnimation = function (points) {
-        if (!points || points.length < 2) {
-            alert('轨迹点不足');
-            return;
-        }
-
-        if (trackAnimation) {
-            cancelAnimationFrame(trackAnimation);
-            trackAnimation = null;
-        }
-
-        trackMarkerSource.clear();
-
-        let currentIndex = 0;
-        let progress = 0;
-
-        
-        const speed = 9;
-
-        const movingStyle = createMovingLocationIcon();
-
-        function animate() {
-            if (currentIndex >= points.length - 1) {
-                return;
-            }
-
-            const startPoint = points[currentIndex];
-            const endPoint = points[currentIndex + 1];
-
-            progress += speed;
-
-            if (progress >= 1) {
-                progress = 0;
-                currentIndex++;
-
-                if (currentIndex >= points.length - 1) {
-                    trackMarkerSource.clear();
-
-                    const endMarker = new ol.Feature({
-                        geometry: new ol.geom.Point(points[points.length - 1])
-                    });
-
-                    endMarker.setStyle(movingStyle);
-                    trackMarkerSource.addFeature(endMarker);
-
-                    return;
-                }
-            }
-
-            const currentX = startPoint[0] + (endPoint[0] - startPoint[0]) * progress;
-            const currentY = startPoint[1] + (endPoint[1] - startPoint[1]) * progress;
-
-            trackMarkerSource.clear();
-
-            const markerFeature = new ol.Feature({
-                geometry: new ol.geom.Point([currentX, currentY])
-            });
-
-            markerFeature.setStyle(movingStyle);
-            trackMarkerSource.addFeature(markerFeature);
-
-            trackAnimation = requestAnimationFrame(animate);
-        }
-
-        animate();
-    };
-})();
 
 // =====================================================
 // 播放轨迹加速最终版
-// 作用：真正加快播放速度，每一帧跳过多个轨迹点
+// 按播放时间沿轨迹移动图标
 // =====================================================
 (function () {
     if (window.__trackReallyFastPatchInstalled) {
@@ -13707,57 +10493,35 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         });
     }
 
-    window.playTrackAnimation = function (points) {
-        if (!points || points.length < 2) {
+    window.playTrackAnimation = function (points, speedMultiplier = 1) {
+        if (!Array.isArray(points) || points.length < 2 || !points.every(point =>
+            Array.isArray(point) && Number.isFinite(point[0]) && Number.isFinite(point[1])
+        ) || !points.some(point => point[0] !== points[0][0] || point[1] !== points[0][1])) {
             alert('轨迹点不足');
             return;
         }
 
-        if (trackAnimation) {
-            cancelAnimationFrame(trackAnimation);
-            trackAnimation = null;
+        stopTrackAnimation();
+        const track = createSimulatedTrackFeature(points);
+        trackSource.clear();
+        trackSource.addFeature(track);
+        const path = track.getGeometry();
+        map.getView().fit(path.getExtent(), { padding: [80, 420, 80, 80], maxZoom: 12 });
+
+        const marker = new ol.Feature({ geometry: new ol.geom.Point(points[0]) });
+        marker.setStyle(createMovingLocationIcon());
+        trackMarkerSource.addFeature(marker);
+
+        const speed = Number.isFinite(speedMultiplier) && speedMultiplier > 0 ? speedMultiplier : 1;
+        const duration = Math.min(30000, Math.max(2500, (points.length - 1) * 40)) / speed;
+        let startTime;
+        function animate(timestamp) {
+            startTime ??= timestamp;
+            const progress = Math.min((timestamp - startTime) / duration, 1);
+            marker.getGeometry().setCoordinates(progress === 1 ? points[points.length - 1] : path.getCoordinateAt(progress));
+            trackAnimation = progress === 1 ? null : requestAnimationFrame(animate);
         }
 
-        trackMarkerSource.clear();
-
-        let currentIndex = 0;
-
-        // 真正控制速度的是这个：
-        // 数值越大，每一帧跳过的轨迹点越多，播放越快
-        const pointsPerFrame = 10;
-
-        const movingStyle = createMovingLocationIcon();
-
-        function drawMarker(coord) {
-            trackMarkerSource.clear();
-
-            const markerFeature = new ol.Feature({
-                geometry: new ol.geom.Point(coord)
-            });
-
-            markerFeature.setStyle(movingStyle);
-            trackMarkerSource.addFeature(markerFeature);
-        }
-
-        function animate() {
-            if (currentIndex >= points.length - 1) {
-                drawMarker(points[points.length - 1]);
-                trackAnimation = null;
-                return;
-            }
-
-            currentIndex += pointsPerFrame;
-
-            if (currentIndex >= points.length) {
-                currentIndex = points.length - 1;
-            }
-
-            drawMarker(points[currentIndex]);
-
-            trackAnimation = requestAnimationFrame(animate);
-        }
-
-        drawMarker(points[0]);
         trackAnimation = requestAnimationFrame(animate);
     };
 })();
@@ -13774,7 +10538,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 
     window.__businessResultPanelFixInstalled = true;
 
-    const oldShowBusinessResult = window.showBusinessResult;
 
     window.showBusinessResult = function (title, html) {
         const featureInfo = document.getElementById('featureInfo');
@@ -13788,7 +10551,7 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         const content = `
             <div class="business-result-content">
                 <h6 style="color:#b22126;font-weight:bold;margin-bottom:10px;">
-                    ${title || '分析结果'}
+                    ${escapeHtml(title || '分析结果')}
                 </h6>
                 ${html || ''}
             </div>
@@ -13887,9 +10650,6 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         return;
     }
 
-    if (!isRealAttractionFeature(feature)) {
-        return;
-    }
         if (!isRealAttractionFeature(feature)) {
             return;
         }
@@ -13909,22 +10669,15 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
                 : (props.name || props.title || props['名称'] || '');
 
         if (attractionName) {
-            const attractionId = props.name || attractionName;
+            const attractionId = getFavoriteName(feature);
 
             html += `
                 <div style="display:flex;justify-content:space-between;align-items:center;">
-                    <h4 style="margin:0;">${attractionName}</h4>
-                    <button id="favoriteBtn" class="btn btn-sm"
-                        style="padding:4px 12px;font-size:0.8rem;"
-                        onclick="toggleFavorite('${String(attractionId).replace(/'/g, "\\'")}')">
-                        ⭐ 收藏
-                    </button>
+                    <h4 style="margin:0;">${escapeHtml(attractionName)}</h4>
+                    ${renderFavoriteButton(attractionId)}
                 </div>
             `;
 
-            if (typeof checkFavoriteStatus === 'function') {
-                checkFavoriteStatus(attractionId);
-            }
         }
 
         const displayProps = ['description', 'category', 'address', 'rating', 'history', 'poetry'];
@@ -13945,18 +10698,18 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
                 html += `
                     <div class="poetry-section">
                         <p><span class="label">📜 相关诗词:</span></p>
-                        <pre style="white-space:pre-wrap;font-family:'Noto Serif SC',serif;font-size:0.85rem;color:#5c3d2e;background:rgba(201,162,39,0.1);padding:10px;border-radius:4px;border-left:3px solid #c9a227;">${value}</pre>
+                        <pre style="white-space:pre-wrap;font-family:'Noto Serif SC',serif;font-size:0.85rem;color:#5c3d2e;background:rgba(201,162,39,0.1);padding:10px;border-radius:4px;border-left:3px solid #c9a227;">${escapeHtml(value)}</pre>
                     </div>
                 `;
             } else if (key === 'history') {
-                html += `<p><span class="label">📖 历史沿革:</span></p><p style="text-indent:2em;line-height:1.7;">${value}</p>`;
+                html += `<p><span class="label">📖 历史沿革:</span></p><p style="text-indent:2em;line-height:1.7;">${escapeHtml(value)}</p>`;
             } else {
                 const label =
                     typeof getLabel === 'function'
                         ? getLabel(key)
                         : key;
 
-                html += `<p><span class="label">${label}:</span> ${value}</p>`;
+                html += `<p><span class="label">${label}:</span> ${escapeHtml(value)}</p>`;
             }
         });
 
@@ -13991,8 +10744,9 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
         }
     }
 
-    // 在点击景点时，延迟补显示两次，覆盖前面 100ms 的误清空
+    // 点击景点后延时补显示，保留最新的详情选择。
     map.on('singleclick', function (evt) {
+        const version = ++attractionDetailVersion;
         let clickedAttraction = null;
 
         map.forEachFeatureAtPixel(evt.pixel, function (feature) {
@@ -14010,13 +10764,13 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
             return;
         }
 
-        setTimeout(function () {
+        function showCurrentAttraction() {
+            if (version !== attractionDetailVersion) return;
             forceShowAttractionInfo(clickedAttraction);
-        }, 180);
+        }
 
-        setTimeout(function () {
-            forceShowAttractionInfo(clickedAttraction);
-        }, 450);
+        setTimeout(showCurrentAttraction, 180);
+        setTimeout(showCurrentAttraction, 450);
     });
 })();
 
@@ -14025,6 +10779,8 @@ setTimeout(removeDuplicateAttractionsByName, 6000);
 // =====================================================
 
 window.AI_API_BASE = 'https://zhiyoumingcheng.onrender.com';
+const AI_CATALOG_PROTOCOL = 'zhiyou-catalog-v1';
+let aiChatPending = false;
 
 function appendAIMessage(role, text) {
     const history = document.getElementById('aiChatHistory');
@@ -14037,7 +10793,7 @@ function appendAIMessage(role, text) {
 
     if (role === 'user') {
         item.className = 'ai-message ai-message-user';
-        item.innerHTML = '<strong>我：</strong>' + escapeAIHTML(text);
+        item.innerHTML = '<strong>我：</strong>' + escapeHtml(text ?? '');
     } else if (role === 'loading') {
         item.className = 'ai-message ai-message-bot ai-message-loading';
         item.innerHTML = 'AI 正在思考，请稍候...';
@@ -14052,76 +10808,111 @@ function appendAIMessage(role, text) {
     return item;
 }
 
-function escapeAIHTML(text) {
-    return String(text || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
+function formatAIAnswer(text) {
+    return escapeHtml(text ?? '').replace(/\n/g, '<br>');
 }
 
-function formatAIAnswer(text) {
-    return escapeAIHTML(text).replace(/\n/g, '<br>');
+function readAIAttractionRating(feature) {
+    for (const key of ['rating', 'score', '评分']) {
+        const value = feature.get(key);
+        if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) continue;
+        const rating = Number(value);
+        if (Number.isFinite(rating) && rating > 0 && rating <= 5) return rating;
+    }
 }
 
 function getAIMapContext() {
-    const context = {};
+    const attractions = [];
+    const text = value => typeof value === 'string' ? value.trim().slice(0, 100) : '';
+    const importCategories = /^(?:历史遗址|历史街区|古建筑|文化景区|自然风光|自然景区|(?:古典|皇家)?园林|名山大川|博物馆|古镇|古迹)$/;
+    function addAttraction(feature, imported) {
+        const geometry = feature.getGeometry();
+        if (geometry?.getType() !== 'Point') return;
 
-    try {
-        if (typeof currentSelectedFeature !== 'undefined' && currentSelectedFeature) {
-            context.selectedAttraction = {
-                name: currentSelectedFeature.get('name') || '',
-                category: currentSelectedFeature.get('category') || '',
-                address: currentSelectedFeature.get('address') || '',
-                rating: currentSelectedFeature.get('rating') || '',
-                description: currentSelectedFeature.get('description') || ''
-            };
-        }
+        const field = (...keys) => keys.map(key => text(feature.get(key))).find(Boolean) || '';
+        const name = field('name', 'title', '名称');
+        const category = field('category', '类别', '分类');
+        if (!name || name === '未命名景点') return;
+        if (imported && !importCategories.test(category) &&
+            !['attraction', 'scenic_spot', '景点', '旅游景点'].includes(feature.get('type'))) return;
 
-        if (typeof attractionsSource !== 'undefined' && attractionsSource) {
-            const features = attractionsSource.getFeatures();
+        const [lon, lat] = geometry.getCoordinates();
+        if (!Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lon) > 180 || Math.abs(lat) > 90) return;
 
-            context.attractionCount = features.length;
-            context.sampleAttractions = features.slice(0, 20).map(function(feature) {
-                return {
-                    name: feature.get('name') || '',
-                    category: feature.get('category') || '',
-                    city: feature.get('city') || '',
-                    province: feature.get('province') || '',
-                    rating: feature.get('rating') || ''
-                };
-            });
-        }
-    } catch (e) {
-        console.warn('AI 上下文获取失败：', e);
+        const inferRegion = !imported && typeof getAttractionName(feature) === 'string';
+        const provinceField = field('province', '省份');
+        const cityField = field('city', '城市', 'area', '地区');
+        const province = provinceField && provinceField !== '其他省份' ? provinceField : (inferRegion ? getAttractionProvince(feature) : '');
+        const city = cityField && cityField !== '其他城市' ? cityField : (inferRegion ? getAttractionCity(feature) : '');
+        const rating = !imported && feature.get('randomRatingAssigned') ? aiSourceRatings.get(feature) : readAIAttractionRating(feature);
+        attractions.push({ name, province, city, category, rating, coordinates: [Number(lon.toFixed(5)), Number(lat.toFixed(5))] });
     }
 
-    return context;
+    attractionsSource.getFeatures().forEach(feature => addAttraction(feature, false));
+    drawSource.getFeatures().filter(feature => aiImportedFeatures.has(feature)).forEach(feature => addAttraction(feature, true));
+    return { attractions };
 }
 
 async function sendToAI(message) {
-    const response = await fetch(window.AI_API_BASE + '/api/chat', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-            message: message,
-            context: getAIMapContext()
-        })
-    });
+    const { hostname, protocol } = window.location;
+    const isLocal = ['localhost', '127.0.0.1', '[::1]'].includes(hostname) || protocol === 'file:';
+    const chatUrl = isLocal ? '/api/chat' : window.AI_API_BASE + '/api/chat';
+    const versionError = () => new Error(isLocal
+        ? '本地 AI 服务未加载当前景点校验代码。请重启项目服务，再从 http://localhost:8080/ 打开并刷新页面。'
+        : '当前线上 AI 服务还未启用景点校验。请使用已更新的本地项目进行验证。');
+    let capability;
+    try {
+        const status = await fetch(`${chatUrl}?capabilities=catalog`, { cache: 'no-store' });
+        if (status.ok) capability = (await status.json())?.catalogProtocol;
+    } catch (error) {
+        if (isLocal) throw versionError();
+        throw new Error('无法连接 AI 服务，请检查网络、服务状态或页面来源配置。', { cause: error });
+    }
+    if (capability !== AI_CATALOG_PROTOCOL) throw versionError();
 
-    const data = await response.json();
+    let response;
+    try {
+        response = await fetch(chatUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ message, context: getAIMapContext() })
+        });
+    } catch (error) {
+        throw new Error('无法连接 AI 服务，请检查网络、服务状态或页面来源配置。', { cause: error });
+    }
 
-    if (!response.ok || !data.success) {
-        throw new Error(data.error || 'AI 请求失败');
+    let data;
+    try {
+        data = await response.json();
+    } catch (error) {
+        throw new Error(`AI 接口未返回 JSON（HTTP ${response.status}）。`, { cause: error });
+    }
+
+    if (data?.data?.error?.code === 'InvalidEndpoint.ClosedEndpoint') {
+        throw new Error('AI 服务的火山方舟接入点已关闭（InvalidEndpoint.ClosedEndpoint）。');
+    }
+
+    if (!response.ok || !data?.success) {
+        throw new Error(data?.error || `AI 请求失败（HTTP ${response.status}）。`);
+    }
+
+    if (data.catalogProtocol !== AI_CATALOG_PROTOCOL) throw versionError();
+
+    if (typeof data.answer !== 'string' || !data.answer.trim() || data.answer === 'AI 没有返回有效内容。') {
+        throw new Error('AI 上游未返回有效回答，请检查 AI 接入点或部署服务日志。');
     }
 
     return data.answer;
 }
 
 async function sendAIChatMessage() {
+    if (aiChatPending) {
+        alert('上一条消息仍在处理中，请稍候。');
+        return;
+    }
+
     const input = document.getElementById('aiChatInput');
 
     if (!input) {
@@ -14141,6 +10932,7 @@ async function sendAIChatMessage() {
 
     const loadingItem = appendAIMessage('loading', '');
 
+    aiChatPending = true;
     try {
         const answer = await sendToAI(message);
 
@@ -14155,9 +10947,10 @@ async function sendAIChatMessage() {
             loadingItem.className = 'ai-message ai-message-bot';
             loadingItem.innerHTML =
                 '<strong>AI：</strong>调用失败：' +
-                escapeAIHTML(error.message) +
-                '<br>请确认你是通过 http://localhost:8080 打开的项目，并且 server.js 正在运行。';
+                escapeHtml(error.message);
         }
+    } finally {
+        aiChatPending = false;
     }
 }
 

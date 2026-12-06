@@ -186,7 +186,6 @@ body {
     right: 0;
     bottom: 0;
     z-index: 1;
-    border-top: 3px solid var(--chinese-gold);
 }
 
 .ol-zoom {
@@ -201,7 +200,6 @@ body {
     border-radius: 6px;
     padding: 6px;
     box-shadow: 0 4px 15px rgba(0,0,0,0.2);
-    z-index: 998;
     color: white;
     min-width: 140px;
     font-size: 0.65rem;
@@ -484,27 +482,6 @@ body {
     overflow-y: auto;
 }
 
-.favorites-panel::before {
-    content: '';
-    position: absolute;
-    top: -8px;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 60%;
-    height: 3px;
-    background: #ffa500;
-}
-
-.favorites-panel h5 {
-    color: #d35400;
-    border-bottom: 2px solid #ffa500;
-    padding-bottom: 10px;
-    margin-bottom: 15px;
-    font-family: 'ZCOOL KuaiLe', 'STKaiti', serif;
-    text-align: center;
-    letter-spacing: 2px;
-}
-
 .favorite-item {
     padding: 10px;
     margin-bottom: 8px;
@@ -626,24 +603,6 @@ body {
 .btn-secondary:hover {
     background-color: #4a3225;
     border-color: #4a3225;
-}
-
-.ol-popup {
-    position: absolute;
-    background: var(--chinese-cream);
-    border: 2px solid var(--chinese-gold);
-    padding: 20px;
-    border-radius: 8px;
-    min-width: 250px;
-    box-shadow: 0 4px 20px rgba(0,0,0,0.3);
-}
-
-.ol-popup:after {
-    border-top-color: var(--chinese-gold);
-}
-
-.ol-popup:before {
-    border-top-color: var(--chinese-gold);
 }
 
 .popup-content h4 {
@@ -782,13 +741,6 @@ body {
     font-size: 0.85rem;
 }
 
-.reviews-source {
-    text-align: right;
-    font-size: 0.7rem;
-    color: #999;
-    margin-top: 10px;
-}
-
 ::-webkit-scrollbar {
     width: 8px;
 }
@@ -832,9 +784,6 @@ body {
 
 .mouse-position {
     position: absolute !important;
-    right: 350px !important;
-    bottom: 55px !important;
-    z-index: 1200 !important;
 
     color: red !important;
     font-weight: bold;
@@ -850,16 +799,6 @@ body {
 .weather-panel {
     top: 150px !important;
     left: 20px !important;
-    max-height: 360px;
-    overflow-y: auto;
-    z-index: 998;
-}
-
-/* 鹰眼图固定放在左下角，并提高层级 */
-.ol-overviewmap {
-    left: 18px !important;
-    bottom: 36px !important;
-    z-index: 1000 !important;
 }
 
 /* 调整鹰眼图大小 */
@@ -898,57 +837,6 @@ body {
     .ol-overviewmap .ol-overviewmap-map {
         width: 140px !important;
         height: 90px !important;
-    }
-}
-
-/* 顶部导航栏中的分析功能按钮区域 */
-.navbar-analysis-tools {
-    margin-left: auto;
-    margin-right: 20px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
-    min-width: 420px;
-}
-
-/* 顶部分析按钮样式 */
-.navbar-analysis-btn {
-    font-weight: bold;
-    letter-spacing: 1px;
-    border: 2px solid #f1c40f;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
-}
-
-/* 小屏幕时自动换行，避免挤压 */
-@media (max-width: 1000px) {
-    .navbar-analysis-tools {
-        min-width: auto;
-        margin-left: 0;
-        margin-right: 0;
-        margin-top: 8px;
-        flex-wrap: wrap;
-    }
-}
-
-/* 属性查询搜索框 */
-.attr-search-box {
-    margin-left: 6px;
-    margin-right: 6px;
-}
-
-.attr-search-box input,
-.attr-search-box select,
-.attr-search-box button {
-    height: 42px;
-    font-size: 15px;
-}
-
-/* 屏幕较小时搜索框自动换行 */
-@media (max-width: 1200px) {
-    .attr-search-box {
-        width: 100% !important;
-        margin-top: 8px;
     }
 }
 
@@ -1047,19 +935,6 @@ body {
 }
 
 /* 右侧分组 */
-.right-query-section {
-    margin-bottom: 14px;
-    padding-bottom: 12px;
-    border-bottom: 1px dashed rgba(201, 162, 39, 0.7);
-}
-
-.right-section-title {
-    color: var(--chinese-brown);
-    font-weight: bold;
-    margin-bottom: 8px;
-    font-size: 15px;
-}
-
 .right-result-title {
     color: var(--chinese-red);
     font-weight: bold;
@@ -1083,13 +958,6 @@ body {
     z-index: 998;
 }
 
-/* 经纬度坐标避开右侧面板 */
-.mouse-position {
-    right: 350px !important;
-    bottom: 55px !important;
-    z-index: 1200 !important;
-}
-
 /* 鹰眼图放在中间地图的左下角 */
 .ol-overviewmap {
     left: 18px !important;
@@ -1105,11 +973,6 @@ body {
 /* 地图缩放按钮稍微下移 */
 .ol-zoom {
     top: 18px !important;
-}
-
-/* 顶部导航栏里不再使用分析按钮区 */
-.navbar-analysis-tools {
-    display: none !important;
 }
 
 /* 小屏幕响应式：改为上下布局 */
@@ -1168,7 +1031,6 @@ body {
     right: 12px !important;
     bottom: 12px !important;
     width: 305px !important;
-    z-index: 1001 !important;
 
     overflow-y: auto !important;
     overflow-x: hidden !important;
@@ -1273,7 +1135,6 @@ body {
 
 /* 顶部导航栏层级提高 */
 .navbar,
-.navbar-custom,
 nav.navbar {
     position: relative !important;
     z-index: 3000 !important;

@@ -4,7 +4,8 @@
   "description": "Travel Map Application",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --expose-internals --test test/route.test.cjs test/map.test.cjs test/http.test.cjs test/catalog.test.cjs test/amap.test.cjs"
   },
   "dependencies": {
     "dotenv": "^17.4.2",

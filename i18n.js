@@ -1,11 +1,8 @@
 const translations = {
     'zh-CN': {
-        language: '中文简体',
-        brand: '智游名城',
         nav: {
             mapTools: '地图工具',
             importGeoJSON: '导入GeoJSON',
-            exportGeoJSON: '导出GeoJSON'
         },
         toolbar: {
             switchBasemap: '切换底图',
@@ -13,8 +10,6 @@ const translations = {
             esriSatellite: 'Esri卫星',
             gaodeSatellite: '高德卫星',
             reset: '复位',
-            queryAttraction: '景点查询',
-            selectAttraction: '-- 请选择景点 --',
             drawPoint: '绘制点',
             drawLine: '绘制线',
             drawPolygon: '绘制面',
@@ -24,23 +19,16 @@ const translations = {
             stopPlay: '停止播放',
             clearFeatures: '清除要素',
             exitDraw: '退出绘制',
-            favorites: '收藏夹',
             routePlan: '路线规划'
         },
         infoPanel: {
             title: '属性信息',
             clickFeature: '点击要素查看详细信息',
-            noFeature: '未选中任何要素',
-            unnamed: '未命名'
         },
         weather: {
             clickAttraction: '点击景点查看天气',
-            humidity: '湿度',
-            wind: '风速',
-            aqi: 'AQI',
             loading: '正在分析空气质量...',
             queryFailed: '查询失败，请稍后重试',
-            noData: '暂无数据',
             excellent: '优',
             good: '良',
             moderate: '轻度污染',
@@ -90,29 +78,18 @@ const translations = {
         },
         route: {
             title: '路线规划',
-            origin: '起点',
-            originPlaceholder: '手动输入地址或从下拉列表选择景点',
-            originInput: '手动输入地址',
             selectAttraction: '选择景点',
-            destination: '终点',
             selectDestination: '-- 请选择目的地景点 --',
-            strategy: '路线方案',
             recommended: '推荐路线（默认）',
             fastest: '最快路线',
             shortest: '最短距离',
             noHighway: '不走高速',
             avoidCongestion: '躲避拥堵',
             leastToll: '收费最少',
-            loading: '正在规划路线，请稍候...',
-            noRoute: '未找到路线，请尝试其他策略或起点',
-            planFailed: '路线规划失败，请检查网络连接',
             close: '关闭',
             plan: '规划路线',
             clear: '清除路线',
             distance: '距离',
-            duration: '时间',
-            start: '出发',
-            end: '到达',
             unknown: '未知',
             kilometers: '公里',
             recommendedBest: '推荐路线（最佳）',
@@ -131,7 +108,6 @@ const translations = {
         track: {
             selectTrack: '选择轨迹',
             selectTrackDesc: '选择一个轨迹进行操作',
-            noTrack: '暂无轨迹',
             play: '播放',
             delete: '删除',
             cancel: '取消',
@@ -144,15 +120,6 @@ const translations = {
             end: '终点',
             selectEnd: '-- 请选择终点 --',
             confirm: '确定',
-            trackName: '请输入轨迹名称（留空则不保存）',
-            saved: '已保存！',
-            savedMsg: '轨迹 "{name}" 已保存！',
-            noSaved: '没有已保存的轨迹',
-            selectFirst: '请先选择一个轨迹',
-            deleted: '轨迹已删除',
-            insufficient: '轨迹点不足',
-            selectFile: '请选择文件',
-            formatError: '文件格式错误'
         },
         favorites: {
             title: '我的收藏',
@@ -160,12 +127,6 @@ const translations = {
             remove: '删除',
             viewOnMap: '在地图显示',
             loadingFailed: '加载收藏失败',
-            confirmRemove: '确定要取消收藏吗？',
-            removed: '已取消收藏',
-            addSuccess: '收藏成功！',
-            addFailed: '收藏失败',
-            removeSuccess: '已取消收藏',
-            removeFailed: '取消收藏失败',
             favorited: '已收藏'
         },
         attractions: {
@@ -177,51 +138,20 @@ const translations = {
             rating: '评分',
             poetry: '诗词',
             reviews: '游客点评',
-            avgRating: '评分',
             noReviews: '暂无用户点评',
             loadFailed: '无法加载点评',
             loadingReviews: '加载点评中...',
-            dataSource: '数据来源',
             name: '名称',
             coordinates: '坐标',
             historyLabel: '历史',
-            info: '信息',
             favorite: '收藏',
             relatedPoetry: '相关诗词',
-            selectedFeatures: '选中了 {count} 个要素',
-            type: '类型'
         },
         modal: {
             import: '导入GeoJSON',
-            selectFile: '选择文件',
             importBtn: '导入',
             cancel: '取消',
-            close: '关闭',
-            track: '轨迹管理',
-            trackList: '轨迹列表'
         },
-        traffic: {
-            smooth: '畅行',
-            slow: '缓行',
-            congested: '拥堵',
-            severe: '严重拥堵'
-        },
-        basemap: {
-            gaode: '高德地图',
-            satellite: '卫星影像',
-            tianditu: '天地图',
-            gaodeSatellite: '高德卫星'
-        },
-        common: {
-            confirm: '确定',
-            cancel: '取消',
-            close: '关闭',
-            save: '保存',
-            delete: '删除',
-            loading: '加载中...',
-            error: '请求失败',
-            ok: '确定'
-        }
     },
 };
 
@@ -261,19 +191,11 @@ function changeLanguage(lang) {
 }
 
 function updateAllTranslations() {
-
-    const el = document.getElementById('xxx');
-    if (el) {
-    el.textContent = translations[currentLang].language;
-    }
     const navMapTools = document.querySelector('a[data-bs-target="#toolbar"]');
     if (navMapTools) navMapTools.textContent = t('nav.mapTools');
     
     const importLink = document.querySelector('a[data-bs-target="#importModal"]');
     if (importLink) importLink.textContent = t('nav.importGeoJSON');
-    
-    const exportLink = document.querySelector('a[onclick*="exportGeoJSON"]');
-    if (exportLink) exportLink.textContent = t('nav.exportGeoJSON');
     
     updateToolbarTranslations();
     updateModalTranslations();
@@ -309,12 +231,6 @@ function updateToolbarTranslations() {
     const resetBtn = document.querySelector('button[onclick="resetView()"]');
     if (resetBtn) resetBtn.textContent = t('toolbar.reset');
     
-    const queryBtn = document.getElementById('attractionQueryBtn');
-    if (queryBtn) queryBtn.textContent = t('toolbar.queryAttraction');
-    
-    const selectItem = document.querySelector('#attractionsMenu a');
-    if (selectItem) selectItem.textContent = t('toolbar.selectAttraction');
-    
     const drawButtons = document.querySelectorAll('.btn-outline-success');
     if (drawButtons[0]) drawButtons[0].textContent = t('toolbar.drawPoint');
     if (drawButtons[1]) drawButtons[1].textContent = t('toolbar.drawLine');
@@ -343,9 +259,6 @@ function updateToolbarTranslations() {
     const exitBtn = document.querySelector('button[onclick="clearDraw()"]');
     if (exitBtn) exitBtn.textContent = t('toolbar.exitDraw');
     
-    const favBtn = document.querySelector('button[onclick="toggleFavoritesPanel()"]');
-    if (favBtn) favBtn.textContent = '⭐ ' + t('toolbar.favorites');
-    
     const routeBtn = document.querySelector('button[data-bs-target="#routeModal"]');
     if (routeBtn) routeBtn.textContent = t('toolbar.routePlan');
 }
@@ -371,20 +284,11 @@ function updateRouteModalTranslations() {
     const routeModalTitle = document.querySelector('#routeModal .modal-title');
     if (routeModalTitle) routeModalTitle.textContent = t('route.title');
     
-    const originLabel = document.querySelector('label[for="routeOrigin"]');
-    if (originLabel) originLabel.textContent = t('route.origin') + '（' + t('route.originPlaceholder') + '）';
-    
     const originSelectOption = document.querySelector('#routeOriginSelect option');
     if (originSelectOption) originSelectOption.textContent = t('route.selectAttraction');
     
-    const destLabel = document.querySelector('label[for="routeDestination"]');
-    if (destLabel) destLabel.textContent = t('route.destination');
-    
     const destSelectOption = document.querySelector('#routeDestination option');
     if (destSelectOption) destSelectOption.textContent = t('route.selectDestination');
-    
-    const strategyLabel = document.querySelector('label[for="routeStrategy"]');
-    if (strategyLabel) strategyLabel.textContent = t('route.strategy');
     
     const strategyOptions = document.querySelectorAll('#routeStrategy option');
     if (strategyOptions[0]) strategyOptions[0].textContent = t('route.recommended');
@@ -410,7 +314,7 @@ function updateFavoritesTranslations() {
     
     const favPanel = document.getElementById('favoritesPanel');
     if (favPanel && favPanel.style.display !== 'none') {
-        loadFavorites();
+        showFavorites();
     }
 }
 
@@ -460,10 +364,8 @@ function updateInfoPanelTranslations() {
                 const attractionId = props.name;
                 const attractionName = typeof getGeoJSONFeatureName === 'function' ? getGeoJSONFeatureName(props) : (props.name || '');
                 html += `<div style="display: flex; justify-content: space-between; align-items: center;">
-                    <h4 style="margin: 0;">${attractionName}</h4>
-                    <button id="favoriteBtn" class="btn btn-sm" style="padding: 4px 12px; font-size: 0.8rem;" onclick="toggleFavorite('${attractionId.replace(/'/g, "\\'")}')">
-                        ⭐ ${t('attractions.favorite')}
-                    </button>
+                    <h4 style="margin: 0;">${escapeHtml(attractionName)}</h4>
+                    ${renderFavoriteButton(attractionId)}
                 </div>`;
             }
             
@@ -473,11 +375,11 @@ function updateInfoPanelTranslations() {
                     if (key === 'rating') {
                         html += `<p><span class="label">${t('attractions.rating')}:</span> ${'★'.repeat(props[key])}</p>`;
                     } else if (key === 'poetry') {
-                        html += `<div class="poetry-section"><p><span class="label">📜 ${t('attractions.relatedPoetry')}:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${props[key]}</pre></div>`;
+                        html += `<div class="poetry-section"><p><span class="label">📜 ${t('attractions.relatedPoetry')}:</span></p><pre style="white-space: pre-wrap; font-family: 'Noto Serif SC', serif; font-size: 0.85rem; color: #5c3d2e; background: rgba(201, 162, 39, 0.1); padding: 10px; border-radius: 4px; border-left: 3px solid #c9a227;">${escapeHtml(props[key])}</pre></div>`;
                     } else if (key === 'history') {
-                        html += `<p><span class="label">📖 ${t('attractions.history')}:</span></p><p style="text-indent: 2em; line-height: 1.7;">${props[key]}</p>`;
+                        html += `<p><span class="label">📖 ${t('attractions.history')}:</span></p><p style="text-indent: 2em; line-height: 1.7;">${escapeHtml(props[key])}</p>`;
                     } else if (typeof getLabel === 'function') {
-                        html += `<p><span class="label">${getLabel(key)}:</span> ${props[key]}</p>`;
+                        html += `<p><span class="label">${getLabel(key)}:</span> ${escapeHtml(props[key])}</p>`;
                     }
                 }
             });
